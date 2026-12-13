@@ -1,0 +1,2454 @@
+--[[
+	TransmuteCD - 奥金锭 / 精炼石中盐 / 潜心研究 冷却CD监控插件
+	支持多角色独立记录、提前2分钟弹窗+声音报警、精美暗金UI面板
+	适配 无限服 (WoW Forever, 正式服框架 build 16001) 及 Retail
+]]
+
+local ADDON_NAME, ns = ...
+-- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
+local L = ns.L or function(s) return s end
+
+local ADDON_VERSION = "2.4.0" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+ns.version = ADDON_VERSION
+
+-- ===================== 诊断日志 =====================
+local DEBUG = false
+local function dbg(msg)
+	if DEBUG then
+		print(L("|cff00ccff[转化CD-调试]|r ") .. tostring(msg))
+	end
+end
+
+-- ===================== 监控配置 =====================
+local WARN_BUFFER = 120 -- 提前报警时间：冷却结束前 2 分钟（120秒）
+
+local CD_ORDER = { "arcanite", "salt", "mooncloth", "research" }
+
+local CD_META = {
+	arcanite = {
+		label        = L("奥金锭"),
+		short        = L("奥金"),
+		tag          = "47h",
+		desc         = L("炼金转化 · 47小时冷却"),
+		spellID      = 17187,
+		profID       = 171, -- 炼金术
+		profNames    = { L("炼金"), "Alchemy" },
+		defaultCD    = 47 * 3600,
+		fallbackIcon = 133223, -- INV_Ingot_05
+		accent       = { 0.95, 0.76, 0.24 }, -- 鎏金
+	},
+	salt = {
+		label        = L("精炼石中盐"),
+		short        = L("石中盐"),
+		tag          = "71h",
+		desc         = L("筛盐器 · 71小时冷却"),
+		spellID      = 19566,
+		itemID       = 15846,
+		profID       = 165, -- 制皮
+		profNames    = { L("制皮"), "Leatherworking" },
+		defaultCD    = 71 * 3600,
+		fallbackIcon = 133848, -- INV_Misc_Dust_02
+		accent       = { 0.36, 0.78, 0.96 }, -- 冰蓝
+	},
+	mooncloth = {
+		label        = L("月布"),
+		short        = L("月布"),
+		tag          = "95h",
+		desc         = L("裁缝净化 · 95小时冷却"),
+		spellID      = 18560,
+		profID       = 197, -- 裁缝
+		profNames    = { L("裁缝"), "Tailoring" },
+		defaultCD    = 95 * 3600,
+		fallbackIcon = 132896, -- INV_Fabric_MoonRag_01
+		accent       = { 0.56, 0.92, 0.84 }, -- 月华银青
+	},
+	research = {
+		label        = L("潜心研究"),
+		short        = L("潜心"),
+		tag          = "23h",
+		desc         = L("专业传承 · 23小时冷却"),
+		spellID      = 1225469,
+		requireSpell = true, -- 按是否学会该传承技能判定
+		defaultCD    = 23 * 3600,
+		fallbackIcon = 133740, -- 潜心研究 IconID
+		accent       = { 0.74, 0.54, 0.98 }, -- 秘法紫
+	},
+}
+
+-- 运行时冷却总时长（允许从游戏 API 校准）
+local CD = {}
+local SPELL_TO_TYPE = {}
+local TYPE_TO_SPELL = {}
+for _, cdType in ipairs(CD_ORDER) do
+	local m = CD_META[cdType]
+	CD[cdType] = m.defaultCD
+	SPELL_TO_TYPE[m.spellID] = cdType
+	TYPE_TO_SPELL[cdType] = m.spellID
+end
+
+local SALT_ITEM_ID = 15846
+
+-- 聊天记录兜底识别（表键不参与 L() 本地化，故英文客户端额外登记英文名）
+local PRODUCTS = {
+	["奥金锭"]     = "arcanite",
+	["精炼石中盐"] = "salt",
+	["月布"]       = "mooncloth",
+	["Arcanite Bar"]          = "arcanite",
+	["Refined Deeprock Salt"] = "salt",
+	["Mooncloth"]             = "mooncloth",
+}
+
+-- 音效配置
+local ALERT_SOUNDS = {
+	warning = {
+		kit  = (SOUNDKIT and (SOUNDKIT.ALARM_CLOCK_WARNING_3 or SOUNDKIT.RAID_WARNING)) or 8959,
+		file = 567397, -- RaidWarning
+	},
+	ready = {
+		kit  = (SOUNDKIT and (SOUNDKIT.READY_CHECK or SOUNDKIT.RAID_WARNING)) or 8960,
+		file = 567407, -- ReadyCheck
+	},
+}
+
+-- ===================== 数据存储 =====================
+-- TransmuteCDDB[charKey][cdType] = epochStart
+-- TransmuteCDDB._settings = { soundEnabled = true, showAlts = false, pos = { ... } }
+
+local function IsCharEntry(key, val)
+	return type(key) == "string" and key ~= "_settings" and type(val) == "table"
+end
+
+local function ExtractCharName(charKey)
+	if type(charKey) ~= "string" then return "" end
+	local _, name = charKey:match("^(.-)%s*%-%s*(.+)$")
+	return (name or charKey):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function ExtractRealmName(charKey)
+	if type(charKey) ~= "string" then return "" end
+	local realm = charKey:match("^(.-)%s*%-%s*.+$")
+	return (realm or ""):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function IsValidRealm(r)
+	return type(r) == "string" and r ~= "" and r:lower() ~= "realm"
+end
+
+local function GetRealmSafe()
+	local r = GetRealmName and GetRealmName()
+	if IsValidRealm(r) then return r end
+	r = GetCVar and GetCVar("realmName")
+	if IsValidRealm(r) then return r end
+	return nil
+end
+
+local function GetCharKey()
+	local name = UnitName("player")
+	if not name or name == "" or name == "Unknown" then
+		return nil
+	end
+	local realm = GetRealmSafe()
+	if realm then
+		return realm .. " - " .. name
+	end
+	-- 若刚加载时尚未拿到服务器名，优先复用存档中该角色已有的规范 key
+	if TransmuteCDDB then
+		for k, v in pairs(TransmuteCDDB) do
+			if IsCharEntry(k, v) and ExtractCharName(k) == name and IsValidRealm(ExtractRealmName(k)) then
+				return k
+			end
+		end
+	end
+	return name
+end
+
+local function GetDB()
+	TransmuteCDDB = TransmuteCDDB or {}
+	local key = GetCharKey()
+	if not key then return {} end
+	TransmuteCDDB[key] = TransmuteCDDB[key] or {}
+	return TransmuteCDDB[key]
+end
+
+local function GetSettings()
+	TransmuteCDDB = TransmuteCDDB or {}
+	local s = TransmuteCDDB._settings
+	if type(s) ~= "table" then
+		s = {}
+		TransmuteCDDB._settings = s
+	end
+	if s.soundEnabled == nil then s.soundEnabled = true end
+	if s.showAlts == nil then s.showAlts = false end
+	return s
+end
+
+-- 分离"2分钟提前报警"和"完全就绪报警"标记，互不吞掉
+local warnedPre = {}
+local warnedReady = {}
+local lastRecordTime = {} -- 防抖：避免同一次施法触发多次打印
+local activeAlerts = {}   -- 当前弹窗展示的报警列表
+local playerLearned = {}  -- 当前角色是否拥有各项专业/技能
+local skillsDetected = false
+
+-- 前置声明（严格使用 local，绝不污染全局 ToggleFrame，避免影响无限服 Y/K 快捷键）
+local ToggleFrame
+local UpdateStatusFrame
+local ShowAlertPopup
+local UpdateAlertPopup
+local DismissAlertFor
+
+-- ===================== 图标获取 =====================
+local function GetCDIcon(cdType)
+	local meta = CD_META[cdType]
+	if not meta then return 134400 end
+	if meta.itemID then
+		if C_Item and C_Item.GetItemIconByID then
+			local ok, icon = pcall(C_Item.GetItemIconByID, meta.itemID)
+			if ok and icon then return icon end
+		end
+		if GetItemIcon then
+			local ok, icon = pcall(GetItemIcon, meta.itemID)
+			if ok and icon then return icon end
+		end
+	end
+	if meta.spellID then
+		if C_Spell and C_Spell.GetSpellTexture then
+			local ok, icon = pcall(C_Spell.GetSpellTexture, meta.spellID)
+			if ok and icon then return icon end
+		end
+		if GetSpellTexture then
+			local ok, icon = pcall(GetSpellTexture, meta.spellID)
+			if ok and icon then return icon end
+		end
+	end
+	return meta.fallbackIcon
+end
+
+-- ===================== 读取游戏真实CD =====================
+local function GameTimeToEpoch(gameTime)
+	if gameTime and gameTime > 0 and GetTime then
+		return time() - GetTime() + gameTime
+	end
+	return nil
+end
+
+local function NormalizeStart(start)
+	if not start or start <= 0 then return nil end
+	local gt = GetTime and GetTime() or 0
+	local tm = time and time() or 0
+	local TEN_DAYS = 10 * 24 * 3600
+
+	if math.abs(start - gt) <= TEN_DAYS then
+		return tm - gt + start
+	elseif math.abs(start - tm) <= TEN_DAYS then
+		return start
+	end
+	return nil
+end
+
+local function QuerySpellCooldown(spellID)
+	if C_Spell and C_Spell.GetSpellCooldown then
+		local ok, info = pcall(C_Spell.GetSpellCooldown, spellID)
+		if ok and info and info.startTime and info.duration and info.duration > 0 then
+			return info.startTime, info.duration
+		end
+	end
+	if GetSpellCooldown then
+		local ok, start, duration = pcall(GetSpellCooldown, spellID)
+		if ok and start and start > 0 and duration and duration > 0 then
+			return start, duration
+		end
+	end
+	return nil, nil
+end
+
+local function QueryItemCooldown(itemID)
+	if C_Item and C_Item.GetItemCooldown then
+		local ok, s, d = pcall(C_Item.GetItemCooldown, itemID)
+		if ok and s and s > 0 and d and d > 0 then
+			return s, d
+		end
+	end
+	if GetItemCooldown then
+		local ok, start, duration = pcall(GetItemCooldown, itemID)
+		if ok and start and start > 0 and duration and duration > 0 then
+			return start, duration
+		end
+	end
+	return nil, nil
+end
+
+-- ===================== 专业与技能检测 =====================
+local function IsSpellLearned(spellID)
+	if not spellID then return false end
+	if C_SpellBook and C_SpellBook.IsSpellKnown then
+		local ok, known = pcall(C_SpellBook.IsSpellKnown, spellID)
+		if ok and known then return true end
+	end
+	if IsPlayerSpell then
+		local ok, known = pcall(IsPlayerSpell, spellID)
+		if ok and known then return true end
+	end
+	if IsSpellKnownOrOverridesKnown then
+		local ok, known = pcall(IsSpellKnownOrOverridesKnown, spellID)
+		if ok and known then return true end
+	end
+	if IsSpellKnown then
+		local ok, known = pcall(IsSpellKnown, spellID)
+		if ok and known then return true end
+	end
+	return false
+end
+
+local function UpdatePlayerSkills()
+	local profIDs = {}
+	local profNames = {}
+	local apiAvailable = false
+
+	-- 方式1：正式服 / 无限服标准 API GetProfessions + GetProfessionInfo
+	if GetProfessions and GetProfessionInfo then
+		apiAvailable = true
+		local p1, p2, p3, p4, p5 = GetProfessions()
+		for _, idx in ipairs({ p1, p2, p3, p4, p5 }) do
+			if idx then
+				local ok, name, _, _, _, _, _, skillLine = pcall(GetProfessionInfo, idx)
+				if ok then
+					if skillLine then profIDs[skillLine] = true end
+					if type(name) == "string" and name ~= "" then
+						table.insert(profNames, name)
+					end
+				end
+			end
+		end
+	end
+
+	-- 方式2：兜底旧版技能栏 API
+	if not apiAvailable and GetNumSkillLines and GetSkillLineInfo then
+		apiAvailable = true
+		local n = GetNumSkillLines() or 0
+		for i = 1, n do
+			local name, isHeader = GetSkillLineInfo(i)
+			if not isHeader and type(name) == "string" and name ~= "" then
+				table.insert(profNames, name)
+			end
+		end
+	end
+
+	local function hasProf(meta)
+		if meta.profID and profIDs[meta.profID] then return true end
+		if meta.profNames then
+			for _, pn in ipairs(profNames) do
+				for _, target in ipairs(meta.profNames) do
+					if pn:find(target, 1, true) then return true end
+				end
+			end
+		end
+		return false
+	end
+
+	local db = GetDB()
+	for _, cdType in ipairs(CD_ORDER) do
+		local meta = CD_META[cdType]
+		if meta.requireSpell then
+			-- 潜心研究：学会该传承法术，或正在冷却中，或已有有效施法记录
+			local s, d = QuerySpellCooldown(meta.spellID)
+			local onRealCD = (s and d and d >= 600 and d <= 864000)
+			playerLearned[cdType] = IsSpellLearned(meta.spellID) or onRealCD or (db[cdType] ~= nil)
+		else
+			-- 专业类（奥金/石中盐/月布）：必须拥有对应专业，或学会该专业法术
+			local okProf = hasProf(meta)
+			local okSpell = (cdType ~= "salt") and IsSpellLearned(meta.spellID) or false
+			playerLearned[cdType] = okProf or okSpell
+		end
+	end
+	skillsDetected = apiAvailable
+
+	-- 自动清除当前角色不属于自身专业的历史误记录
+	if apiAvailable and GetCharKey() then
+		for _, cdType in ipairs(CD_ORDER) do
+			if not playerLearned[cdType] and db[cdType] ~= nil then
+				db[cdType] = nil
+				dbg(L("已清理非本专业记录：") .. CD_META[cdType].label)
+			end
+		end
+	end
+end
+
+local function SyncFromGame(cdType)
+	local meta = CD_META[cdType]
+	-- 没有对应专业的角色不同步该专业CD（防止小号读到账号/残余冷却）
+	if skillsDetected and meta and not meta.requireSpell and not playerLearned[cdType] then
+		return false
+	end
+
+	local MAX_DUR = 10 * 24 * 3600 -- 10天
+	local MIN_DUR = 10 * 60        -- 10分钟（过滤掉 1.5s GCD）
+	local gt = GetTime and GetTime() or 0
+
+	local start, duration
+	if cdType == "salt" then
+		start, duration = QueryItemCooldown(SALT_ITEM_ID)
+		if not start then
+			start, duration = QuerySpellCooldown(TYPE_TO_SPELL[cdType])
+		end
+	else
+		start, duration = QuerySpellCooldown(TYPE_TO_SPELL[cdType])
+	end
+
+	-- 过滤掉没有冷却或仅为 GCD 的情况
+	if not (start and duration and duration >= MIN_DUR and duration <= MAX_DUR) then
+		return false
+	end
+
+	local epochStart = nil
+	if math.abs(start - gt) <= MAX_DUR then
+		epochStart = GameTimeToEpoch(start)
+		CD[cdType] = duration
+		dbg(string.format(L("[基准A] %s start=GetTime基准，剩余 %.2f 小时"),
+			cdType, (start + duration - gt) / 3600))
+	elseif math.abs(start - time()) <= MAX_DUR then
+		epochStart = start
+		CD[cdType] = duration
+		dbg(string.format(L("[基准B] %s start=time基准，剩余 %.2f 小时"),
+			cdType, (start + duration - time()) / 3600))
+	else
+		local srvNow = nil
+		if GetServerTime then
+			local ok, v = pcall(GetServerTime)
+			if ok and type(v) == "number" then srvNow = v end
+		end
+		if srvNow and srvNow > 0 and math.abs(start - srvNow) <= 30 * 24 * 3600 then
+			epochStart = start
+			CD[cdType] = duration
+			dbg(string.format(L("[基准C] %s start=服务端时间戳，剩余 %.2f 小时"),
+				cdType, (start + duration - srvNow) / 3600))
+		end
+	end
+
+	if not epochStart then
+		dbg(string.format(L("无法判断 %s 的 start 基准（start=%s GetTime=%s time=%s），放弃同步"),
+			cdType, tostring(start), tostring(gt), tostring(time())))
+		return false
+	end
+
+	local remaining = (epochStart + CD[cdType]) - time()
+	if remaining < -WARN_BUFFER or remaining > MAX_DUR then
+		dbg(string.format(L("%s 剩余时间异常（%.1f 小时），放弃同步"), cdType, remaining / 3600))
+		return false
+	end
+
+	local charKey = GetCharKey()
+	if not charKey then return false end
+	local db = GetDB()
+	local prev = db[cdType]
+	db[cdType] = epochStart
+	if meta and meta.requireSpell then
+		playerLearned[cdType] = true
+	end
+	-- 若检测到新一轮冷却（开始时间明显更新），重置该项提醒状态
+	if prev and math.abs(epochStart - prev) > 60 and remaining > WARN_BUFFER then
+		local warnKey = charKey .. "|" .. cdType
+		warnedPre[warnKey] = nil
+		warnedReady[warnKey] = nil
+		if DismissAlertFor then DismissAlertFor(charKey, cdType) end
+	end
+	return true
+end
+
+-- ===================== 时间格式化工具 =====================
+local function FormatRemaining(seconds)
+	if seconds <= 0 then return L("已就绪") end
+	local h = math.floor(seconds / 3600)
+	local m = math.floor((seconds % 3600) / 60)
+	local s = math.floor(seconds % 60)
+	if h > 0 then
+		return string.format(L("%d时%02d分%02d秒"), h, m, s)
+	elseif m > 0 then
+		return string.format(L("%d分%02d秒"), m, s)
+	else
+		return string.format(L("%d秒"), s)
+	end
+end
+
+local function FormatCompact(seconds)
+	if seconds <= 0 then return L("|cff34eb7a就绪|r") end
+	local h = math.floor(seconds / 3600)
+	local m = math.floor((seconds % 3600) / 60)
+	local s = math.floor(seconds % 60)
+	if h > 0 then
+		return string.format("%dh%02dm", h, m)
+	elseif m > 0 then
+		return string.format("%dm%02ds", m, s)
+	else
+		return string.format("%ds", s)
+	end
+end
+
+local function FormatReadyTime(readyTime)
+	local now = time()
+	local targetDay = date("%Y%m%d", readyTime)
+	local today     = date("%Y%m%d", now)
+	local tomorrow  = date("%Y%m%d", now + 86400)
+	local dayAfter  = date("%Y%m%d", now + 172800)
+	local hm        = date("%H:%M", readyTime)
+
+	if targetDay == today then
+		return L("今天 ") .. hm
+	elseif targetDay == tomorrow then
+		return L("明天 ") .. hm
+	elseif targetDay == dayAfter then
+		return L("后天 ") .. hm
+	else
+		return date("%m/%d %H:%M", readyTime)
+	end
+end
+
+local function GetRemaining(cdType, charData)
+	local db = charData or GetDB()
+	local startTime = db[cdType]
+	if not startTime then return nil end
+	return (startTime + CD[cdType]) - time()
+end
+
+local function GetReadyTime(cdType, charData)
+	local db = charData or GetDB()
+	local startTime = db[cdType]
+	if not startTime then return nil end
+	return startTime + CD[cdType]
+end
+
+-- ===================== 记录逻辑 =====================
+local function RecordCD(cdType, silent)
+	local meta = CD_META[cdType]
+	if not meta then return end
+
+	local now = time()
+	local charKey = GetCharKey()
+	if not charKey then return end
+	local debounceKey = charKey .. "|" .. cdType
+	if not silent and lastRecordTime[debounceKey] and (now - lastRecordTime[debounceKey]) < 3 then
+		return
+	end
+	lastRecordTime[debounceKey] = now
+
+	local db = GetDB()
+	local start, duration
+	if cdType == "salt" then
+		start, duration = QueryItemCooldown(SALT_ITEM_ID)
+		if not start then
+			start, duration = QuerySpellCooldown(meta.spellID)
+		end
+	else
+		start, duration = QuerySpellCooldown(meta.spellID)
+	end
+
+	if start and start > 0 and duration and duration >= 600 and duration <= 864000 then
+		local epochStart = NormalizeStart(start)
+		db[cdType] = epochStart or now
+		CD[cdType] = duration
+	else
+		db[cdType] = now
+	end
+
+	warnedPre[debounceKey] = nil
+	warnedReady[debounceKey] = nil
+	playerLearned[cdType] = true
+	if DismissAlertFor then
+		DismissAlertFor(charKey, cdType)
+	end
+
+	if not silent then
+		print(string.format(L("|cffffd154[转化CD]|r 已记录 |cff34eb7a%s|r 冷却，%s 后就绪（%s）。"),
+			meta.label, FormatRemaining(CD[cdType]), FormatReadyTime(db[cdType] + CD[cdType])))
+	end
+	if UpdateStatusFrame and TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+		UpdateStatusFrame()
+	end
+end
+
+local function SyncAllFromGame()
+	for _, cdType in ipairs(CD_ORDER) do
+		local ok = SyncFromGame(cdType)
+		if ok then
+			local remaining = GetRemaining(cdType)
+			dbg(string.format(L("从游戏同步到 %s 的CD：时长 %.1f 小时，剩余 %.1f 小时"),
+				CD_META[cdType].label, CD[cdType] / 3600, (remaining or 0) / 3600))
+		end
+	end
+end
+
+-- 自动合并因服务器名延迟加载产生的重复角色记录（保留每项最新的CD时间戳）
+local function DeduplicateDB()
+	if not TransmuteCDDB then return 0 end
+	local groups = {}
+	local currentRealm = GetRealmSafe()
+
+	for k, v in pairs(TransmuteCDDB) do
+		if IsCharEntry(k, v) then
+			local cname = ExtractCharName(k)
+			if cname == "" or cname == "Unknown" then
+				TransmuteCDDB[k] = nil
+			else
+				groups[cname] = groups[cname] or { keys = {} }
+				table.insert(groups[cname].keys, k)
+			end
+		end
+	end
+
+	local mergedCount = 0
+	for cname, g in pairs(groups) do
+		local bestKey = nil
+		for _, k in ipairs(g.keys) do
+			if IsValidRealm(ExtractRealmName(k)) then
+				bestKey = k
+				break
+			end
+		end
+		if not bestKey then
+			bestKey = currentRealm and (currentRealm .. " - " .. cname) or cname
+		end
+
+		if #g.keys > 1 or g.keys[1] ~= bestKey then
+			local merged = TransmuteCDDB[bestKey] or {}
+			for _, k in ipairs(g.keys) do
+				local src = TransmuteCDDB[k]
+				if src and k ~= bestKey then
+					for _, cdType in ipairs(CD_ORDER) do
+						local ts = src[cdType]
+						if ts and (not merged[cdType] or ts > merged[cdType]) then
+							merged[cdType] = ts
+						end
+					end
+					TransmuteCDDB[k] = nil
+					mergedCount = mergedCount + 1
+				end
+			end
+			TransmuteCDDB[bestKey] = merged
+		end
+	end
+	return mergedCount
+end
+
+local function CleanInvalidData()
+	local MAX_DUR = 10 * 24 * 3600
+	local cleaned = false
+	for charKey, data in pairs(TransmuteCDDB or {}) do
+		if IsCharEntry(charKey, data) then
+			for _, cdType in ipairs(CD_ORDER) do
+				local startTime = data[cdType]
+				if startTime then
+					local remaining = (startTime + CD[cdType]) - time()
+					if remaining > MAX_DUR or remaining < -MAX_DUR then
+						data[cdType] = nil
+						cleaned = true
+						dbg(L("清理异常数据：") .. charKey .. L(" 的 ") .. CD_META[cdType].label)
+					end
+				end
+			end
+		end
+	end
+	return cleaned
+end
+
+local function OnChatMessage(self, event, ...)
+	local text = ...
+	if not text then return end
+	for product, cdType in pairs(PRODUCTS) do
+		if (text:find(L("制造")) or text:find(L("获得")) or text:find(L("转化"))) and text:find(product) then
+			RecordCD(cdType)
+			return
+		end
+	end
+end
+
+local function OnCombatLogEvent()
+	if not CombatLogGetCurrentEventInfo then return end
+	local _, subEvent, _, sourceGUID, _, _, _, _, _, _, _, _, spellID = CombatLogGetCurrentEventInfo()
+	-- 仅在施法成功时记录（避免 25 秒施法的潜心研究被打断时误记）
+	if subEvent ~= "SPELL_CAST_SUCCESS" then return end
+	if sourceGUID ~= UnitGUID("player") then return end
+	local cdType = SPELL_TO_TYPE[spellID]
+	if cdType then
+		RecordCD(cdType)
+	end
+end
+
+-- ===================== 声音与屏幕提示 =====================
+local function ShowCenterMessage(msg, r, g, b)
+	r, g, b = r or 1.0, g or 0.82, b or 0.15
+	if UIErrorsFrame then
+		UIErrorsFrame:AddMessage(msg, r, g, b, 1.0)
+	end
+	if RaidWarningFrame and RaidNotice_AddMessage then
+		local info = ChatTypeInfo and ChatTypeInfo["RAID_WARNING"] or { r = r, g = g, b = b }
+		RaidNotice_AddMessage(RaidWarningFrame, msg, info)
+	end
+end
+
+local function PlaySoundOnce(kind)
+	local cfg = ALERT_SOUNDS[kind] or ALERT_SOUNDS.warning
+	local played = false
+	if PlaySound and cfg.kit then
+		local ok, willPlay = pcall(PlaySound, cfg.kit, "Master")
+		if ok and willPlay then played = true end
+	end
+	if not played and PlaySoundFile and cfg.file then
+		pcall(PlaySoundFile, cfg.file, "Master")
+	end
+end
+
+local function PlayAlertSound(kind)
+	if not GetSettings().soundEnabled then return end
+	PlaySoundOnce(kind)
+	-- 2分钟提前报警：间隔 0.55 秒补响一声，更醒目
+	if kind == "warning" and C_Timer and C_Timer.After then
+		C_Timer.After(0.55, function()
+			if GetSettings().soundEnabled then
+				PlaySoundOnce("ready")
+			end
+		end)
+	end
+end
+
+-- ===================== UI 辅助绘制 =====================
+local function SetFontSize(fs, size, flags)
+	local fontPath, _, oldFlags = fs:GetFont()
+	if fontPath then
+		fs:SetFont(fontPath, size, flags ~= nil and flags or (oldFlags or ""))
+	end
+end
+
+local function SetVerticalGradient(tex, r1, g1, b1, a1, r2, g2, b2, a2)
+	tex:SetColorTexture(1, 1, 1, 1)
+	if CreateColor and tex.SetGradient then
+		local ok = pcall(function()
+			tex:SetGradient("VERTICAL", CreateColor(r2, g2, b2, a2), CreateColor(r1, g1, b1, a1))
+		end)
+		if ok then return end
+	end
+	tex:SetColorTexture(r1, g1, b1, a1)
+end
+
+local function CreateBorderLines(parent, thickness, r, g, b, a, inset)
+	inset = inset or 0
+	local edges = {}
+	local function mk()
+		local t = parent:CreateTexture(nil, "BORDER")
+		t:SetColorTexture(r, g, b, a)
+		return t
+	end
+	edges.top = mk()
+	edges.top:SetPoint("TOPLEFT", parent, "TOPLEFT", inset, -inset)
+	edges.top:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -inset, -inset)
+	edges.top:SetHeight(thickness)
+
+	edges.bottom = mk()
+	edges.bottom:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", inset, inset)
+	edges.bottom:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -inset, inset)
+	edges.bottom:SetHeight(thickness)
+
+	edges.left = mk()
+	edges.left:SetPoint("TOPLEFT", parent, "TOPLEFT", inset, -inset)
+	edges.left:SetPoint("BOTTOMLEFT", parent, "BOTTOMLEFT", inset, inset)
+	edges.left:SetWidth(thickness)
+
+	edges.right = mk()
+	edges.right:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -inset, -inset)
+	edges.right:SetPoint("BOTTOMRIGHT", parent, "BOTTOMRIGHT", -inset, inset)
+	edges.right:SetWidth(thickness)
+
+	function edges:SetColor(nr, ng, nb, na)
+		self.top:SetColorTexture(nr, ng, nb, na)
+		self.bottom:SetColorTexture(nr, ng, nb, na)
+		self.left:SetColorTexture(nr, ng, nb, na)
+		self.right:SetColorTexture(nr, ng, nb, na)
+	end
+	return edges
+end
+
+local function CreateRoundedFrame(frameType, name, parent)
+	local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+	return CreateFrame(frameType, name, parent, template)
+end
+
+-- 统一小圆角样式（使用暴雪原生平滑圆角 Tooltip 边框，兼顾所有版本）
+local function ApplyRoundedStyle(frame, edgeSize, inset, bgR, bgG, bgB, bgA, bdR, bdG, bdB, bdA)
+	edgeSize = edgeSize or 12
+	inset = inset or 3
+	if frame.SetBackdrop then
+		frame:SetBackdrop({
+			bgFile   = "Interface\\Buttons\\WHITE8x8",
+			edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+			tile     = false,
+			edgeSize = edgeSize,
+			insets   = { left = inset, right = inset, top = inset, bottom = inset },
+		})
+		frame:SetBackdropColor(bgR, bgG, bgB, bgA)
+		frame:SetBackdropBorderColor(bdR, bdG, bdB, bdA)
+		frame._useBackdrop = true
+	else
+		frame._fallbackBg = frame:CreateTexture(nil, "BACKGROUND")
+		frame._fallbackBg:SetAllPoints(frame)
+		frame._fallbackBg:SetColorTexture(bgR, bgG, bgB, bgA)
+		frame._fallbackBorder = CreateBorderLines(frame, 1, bdR, bdG, bdB, bdA)
+	end
+
+	function frame:SetRoundedBgColor(r, g, b, a)
+		if self._useBackdrop then
+			self:SetBackdropColor(r, g, b, a)
+		elseif self._fallbackBg then
+			self._fallbackBg:SetColorTexture(r, g, b, a)
+		end
+	end
+
+	function frame:SetRoundedBorderColor(r, g, b, a)
+		if self._useBackdrop then
+			self:SetBackdropBorderColor(r, g, b, a)
+		elseif self._fallbackBorder then
+			self._fallbackBorder:SetColor(r, g, b, a)
+		end
+	end
+end
+
+-- 支持自定义独立底色、悬停色、边框色与小字号的小圆角精致按钮
+local function CreateStyledButton(parent, width, height, text, style)
+	style = style or {}
+	local bg  = style.bg    or { 0.16, 0.17, 0.24, 0.92 }
+	local hov = style.hover or { math.min(1, bg[1] + 0.10), math.min(1, bg[2] + 0.10), math.min(1, bg[3] + 0.12), 1.0 }
+	local bd  = style.bd    or { 0.85, 0.72, 0.34, 0.72 }
+	local txt = style.txt   or { 0.96, 0.94, 0.88 }
+	local fontSize = style.fontSize or 10.5
+
+	local btn = CreateRoundedFrame("Button", nil, parent)
+	btn:SetSize(width, height)
+	btn._bgColor = bg
+	btn._hoverColor = hov
+	btn._bdColor = bd
+	btn._txtColor = txt
+
+	ApplyRoundedStyle(btn, 9, 2, bg[1], bg[2], bg[3], bg[4], bd[1], bd[2], bd[3], bd[4])
+
+	btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	btn.label:SetPoint("CENTER", btn, "CENTER", 0, 0)
+	SetFontSize(btn.label, fontSize, "")
+	btn.label:SetText(text)
+	btn.label:SetTextColor(txt[1], txt[2], txt[3])
+
+	function btn:SetStyleColors(newBg, newHov, newBd, newTxt)
+		self._bgColor = newBg
+		self._hoverColor = newHov
+		self._bdColor = newBd
+		self._txtColor = newTxt
+		self:SetRoundedBgColor(newBg[1], newBg[2], newBg[3], newBg[4])
+		self:SetRoundedBorderColor(newBd[1], newBd[2], newBd[3], newBd[4])
+		self.label:SetTextColor(newTxt[1], newTxt[2], newTxt[3])
+	end
+
+	btn:SetScript("OnEnter", function(self)
+		local h = self._hoverColor
+		local b = self._bdColor
+		self:SetRoundedBgColor(h[1], h[2], h[3], h[4])
+		self:SetRoundedBorderColor(b[1], b[2], b[3], 1.0)
+		self.label:SetTextColor(1, 0.98, 0.92)
+		if self.tooltipText then
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText(self.tooltipText, 1, 0.86, 0.35)
+			if self.tooltipSub then
+				GameTooltip:AddLine(self.tooltipSub, 0.8, 0.82, 0.88, true)
+			end
+			GameTooltip:Show()
+		end
+	end)
+	btn:SetScript("OnLeave", function(self)
+		local c = self._bgColor
+		local b = self._bdColor
+		local t = self._txtColor
+		self:SetRoundedBgColor(c[1], c[2], c[3], c[4])
+		self:SetRoundedBorderColor(b[1], b[2], b[3], b[4])
+		self.label:SetTextColor(t[1], t[2], t[3])
+		GameTooltip:Hide()
+	end)
+	return btn
+end
+
+-- ===================== UI：2分钟预警 / 就绪 精美弹窗 =====================
+local function CreateAlertPopup()
+	if TransmuteCDAlertPopup then return TransmuteCDAlertPopup end
+
+	local p = CreateRoundedFrame("Frame", "TransmuteCDAlertPopup", UIParent)
+	p:SetSize(382, 138)
+	p:SetPoint("CENTER", UIParent, "CENTER", 0, 175)
+	p:SetFrameStrata("DIALOG")
+	p:SetFrameLevel(100)
+	p:EnableMouse(true)
+	p:SetMovable(true)
+	p:SetClampedToScreen(true)
+	p:RegisterForDrag("LeftButton")
+	p:SetScript("OnDragStart", function(self) self:StartMoving() end)
+	p:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+
+	-- 圆角外阴影
+	p.shadow = CreateRoundedFrame("Frame", nil, p)
+	p.shadow:SetFrameLevel(math.max(1, p:GetFrameLevel() - 1))
+	p.shadow:SetPoint("TOPLEFT", p, "TOPLEFT", -4, 4)
+	p.shadow:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", 4, -4)
+	ApplyRoundedStyle(p.shadow, 14, 4, 0, 0, 0, 0.58, 0, 0, 0, 0.65)
+
+	-- 小圆角主体与发光边框
+	ApplyRoundedStyle(p, 13, 3, 0.07, 0.08, 0.12, 0.97, 1.0, 0.68, 0.16, 0.95)
+
+	-- 顶部柔光渐变装饰
+	p.topSheen = p:CreateTexture(nil, "ARTWORK", nil, -1)
+	p.topSheen:SetPoint("TOPLEFT", p, "TOPLEFT", 4, -4)
+	p.topSheen:SetPoint("TOPRIGHT", p, "TOPRIGHT", -4, -4)
+	p.topSheen:SetHeight(30)
+	SetVerticalGradient(p.topSheen, 0.22, 0.15, 0.08, 0.55, 0.07, 0.08, 0.12, 0.0)
+
+	-- 顶部状态标签
+	p.badge = p:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	p.badge:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -12)
+	SetFontSize(p.badge, 12.5, "")
+	p.badge:SetText(L("冷却即将就绪"))
+
+	-- 右上关闭 ×
+	p.closeBtn = CreateStyledButton(p, 20, 20, "×", {
+		bg = { 0.34, 0.11, 0.14, 0.90 },
+		hover = { 0.52, 0.16, 0.20, 1.0 },
+		bd = { 0.88, 0.36, 0.38, 0.80 },
+		txt = { 1.0, 0.85, 0.85 },
+		fontSize = 11,
+	})
+	p.closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -10, -9)
+	p.closeBtn:SetScript("OnClick", function()
+		wipe(activeAlerts)
+		p:Hide()
+	end)
+
+	-- 分隔线
+	p.div = p:CreateTexture(nil, "ARTWORK")
+	p.div:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -34)
+	p.div:SetPoint("TOPRIGHT", p, "TOPRIGHT", -14, -34)
+	p.div:SetHeight(1)
+	p.div:SetColorTexture(1, 0.78, 0.28, 0.28)
+
+	-- 小圆角图标容器
+	p.iconFrame = CreateRoundedFrame("Frame", nil, p)
+	p.iconFrame:SetSize(46, 46)
+	p.iconFrame:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -44)
+	ApplyRoundedStyle(p.iconFrame, 9, 2, 0.04, 0.04, 0.06, 0.95, 1.0, 0.75, 0.22, 0.95)
+
+	p.icon = p.iconFrame:CreateTexture(nil, "ARTWORK")
+	p.icon:SetPoint("TOPLEFT", p.iconFrame, "TOPLEFT", 3, -3)
+	p.icon:SetPoint("BOTTOMRIGHT", p.iconFrame, "BOTTOMRIGHT", -3, 3)
+	p.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+	-- 标题与倒计时
+	p.itemTitle = p:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+	p.itemTitle:SetPoint("TOPLEFT", p.iconFrame, "TOPRIGHT", 12, -2)
+	p.itemTitle:SetPoint("RIGHT", p, "RIGHT", -16, 0)
+	p.itemTitle:SetJustifyH("LEFT")
+
+	p.countdown = p:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	p.countdown:SetPoint("TOPLEFT", p.itemTitle, "BOTTOMLEFT", 0, -5)
+	p.countdown:SetPoint("RIGHT", p, "RIGHT", -16, 0)
+	p.countdown:SetJustifyH("LEFT")
+
+	p.extraInfo = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	p.extraInfo:SetPoint("TOPLEFT", p.countdown, "BOTTOMLEFT", 0, -3)
+	p.extraInfo:SetPoint("RIGHT", p, "RIGHT", -16, 0)
+	p.extraInfo:SetJustifyH("LEFT")
+	SetFontSize(p.extraInfo, 10.5, "")
+	p.extraInfo:SetTextColor(0.68, 0.72, 0.80)
+
+	-- 底部按钮栏
+	p.openBtn = CreateStyledButton(p, 96, 24, L("打开主面板"), {
+		bg = { 0.11, 0.26, 0.38, 0.94 },
+		hover = { 0.16, 0.38, 0.54, 1.0 },
+		bd = { 0.38, 0.76, 0.96, 0.85 },
+		txt = { 0.86, 0.96, 1.0 },
+		fontSize = 11,
+	})
+	p.openBtn:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 16, 12)
+	p.openBtn:SetScript("OnClick", function()
+		if TransmuteCDStatusFrame then
+			TransmuteCDStatusFrame:Show()
+			UpdateStatusFrame()
+		else
+			ToggleFrame()
+		end
+	end)
+
+	p.okBtn = CreateStyledButton(p, 96, 24, L("知道了"), {
+		bg = { 0.38, 0.27, 0.08, 0.94 },
+		hover = { 0.52, 0.38, 0.12, 1.0 },
+		bd = { 0.95, 0.76, 0.26, 0.90 },
+		txt = { 1.0, 0.95, 0.80 },
+		fontSize = 11,
+	})
+	p.okBtn:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -16, 12)
+	p.okBtn:SetScript("OnClick", function()
+		wipe(activeAlerts)
+		p:Hide()
+	end)
+
+	p:SetScript("OnMouseDown", function(self, button)
+		if button == "RightButton" then
+			wipe(activeAlerts)
+			self:Hide()
+		end
+	end)
+
+	-- 呼吸灯边框动画
+	p.pulseTime = 0
+	p:SetScript("OnUpdate", function(self, elapsed)
+		self.pulseTime = self.pulseTime + elapsed
+		local alpha = 0.52 + 0.48 * math.abs(math.sin(self.pulseTime * 3.2))
+		local cr, cg, cb = self.glowR or 1.0, self.glowG or 0.65, self.glowB or 0.15
+		self:SetRoundedBorderColor(cr, cg, cb, alpha)
+	end)
+
+	p:Hide()
+	return p
+end
+
+UpdateAlertPopup = function()
+	local p = TransmuteCDAlertPopup
+	if not p or not p:IsShown() then return end
+
+	local primary = activeAlerts[1]
+	if not primary then
+		p:Hide()
+		return
+	end
+
+	local meta = CD_META[primary.cdType]
+	local remaining
+	if primary.mockExpire then
+		remaining = primary.mockExpire - time()
+	else
+		local charData = TransmuteCDDB and TransmuteCDDB[primary.charKey]
+		remaining = charData and GetRemaining(primary.cdType, charData) or 0
+	end
+
+	local isReady = (remaining <= 0)
+	local isCurrent = (primary.charKey == GetCharKey())
+
+	p.icon:SetTexture(GetCDIcon(primary.cdType))
+
+	if isReady then
+		p.glowR, p.glowG, p.glowB = 0.20, 0.90, 0.48
+		p.iconFrame:SetRoundedBorderColor(0.25, 0.92, 0.50, 0.95)
+		SetVerticalGradient(p.topSheen, 0.08, 0.24, 0.15, 0.55, 0.07, 0.08, 0.12, 0.0)
+		p.badge:SetText(L("|cff34eb7a◆ 冷却已就绪|r") .. (primary.isTest and L("  |cff888888(测试预览)|r") or ""))
+		p.countdown:SetText(L("|cff34eb7a已就绪，可以立即使用！|r"))
+	else
+		p.glowR, p.glowG, p.glowB = 1.0, 0.58, 0.14
+		p.iconFrame:SetRoundedBorderColor(1.0, 0.65, 0.18, 0.95)
+		SetVerticalGradient(p.topSheen, 0.25, 0.16, 0.06, 0.55, 0.07, 0.08, 0.12, 0.0)
+		p.badge:SetText(L("|cffffaa2b▲ 冷却即将就绪（2分钟预警）|r") .. (primary.isTest and L("  |cff888888(测试预览)|r") or ""))
+		p.countdown:SetText(string.format(L("距离就绪仅剩：|cffffd154%s|r"), FormatRemaining(remaining)))
+	end
+
+	local cleanWho = primary.charKey:gsub("^%s*%-%s*", "")
+	local whoText = isCurrent and "" or ("|cff66d9ff[" .. cleanWho .. "]|r ")
+	p.itemTitle:SetText(whoText .. "|cffffffff" .. meta.label .. "|r")
+
+	if #activeAlerts > 1 then
+		local others = {}
+		for i = 2, math.min(#activeAlerts, 4) do
+			local a = activeAlerts[i]
+			local m = CD_META[a.cdType]
+			local cleanA = a.charKey:gsub("^%s*%-%s*", "")
+			local prefix = (a.charKey == GetCharKey()) and "" or (cleanA .. "·")
+			table.insert(others, prefix .. m.short)
+		end
+		p.extraInfo:SetText(L("另有 ") .. (#activeAlerts - 1) .. L(" 项待处理：") .. table.concat(others, L("、")))
+	else
+		p.extraInfo:SetText(isCurrent and L("左键拖动弹窗 · 右键快速关闭") or (L("所属角色：") .. cleanWho))
+	end
+end
+
+ShowAlertPopup = function(charKey, cdType, mode, mockSeconds)
+	local p = CreateAlertPopup()
+	local key = charKey .. "|" .. cdType
+	local found = nil
+	for _, entry in ipairs(activeAlerts) do
+		if entry.key == key then
+			found = entry
+			break
+		end
+	end
+	if found then
+		found.mode = mode
+		if mockSeconds then
+			found.mockExpire = time() + mockSeconds
+			found.isTest = true
+		end
+	else
+		table.insert(activeAlerts, 1, {
+			key        = key,
+			charKey    = charKey,
+			cdType     = cdType,
+			mode       = mode,
+			mockExpire = mockSeconds and (time() + mockSeconds) or nil,
+			isTest     = mockSeconds ~= nil,
+		})
+	end
+	p:Show()
+	UpdateAlertPopup()
+end
+
+DismissAlertFor = function(charKey, cdType)
+	local key = charKey .. "|" .. cdType
+	for i = #activeAlerts, 1, -1 do
+		if activeAlerts[i].key == key then
+			table.remove(activeAlerts, i)
+		end
+	end
+	if TransmuteCDAlertPopup and TransmuteCDAlertPopup:IsShown() then
+		if #activeAlerts == 0 then
+			TransmuteCDAlertPopup:Hide()
+		else
+			UpdateAlertPopup()
+		end
+	end
+end
+
+-- ===================== 提醒检测逻辑 =====================
+local function CheckReminders()
+	for charKey, data in pairs(TransmuteCDDB or {}) do
+		if IsCharEntry(charKey, data) then
+			for _, cdType in ipairs(CD_ORDER) do
+				local startTime = data[cdType]
+				if startTime then
+					local meta = CD_META[cdType]
+					local remaining = (startTime + CD[cdType]) - time()
+					local isCurrent = (charKey == GetCharKey())
+					local warnKey = charKey .. "|" .. cdType
+					local who = isCurrent and "" or ("[" .. charKey .. "] ")
+
+					if remaining <= 0 and not warnedReady[warnKey] then
+						-- CD 已完全就绪
+						warnedReady[warnKey] = true
+						warnedPre[warnKey] = true
+						local msg = string.format(L("%s%s 冷却已就绪，可以点了！"), who, meta.label)
+						ShowCenterMessage(msg, 0.25, 0.95, 0.50)
+						PlayAlertSound("ready")
+						ShowAlertPopup(charKey, cdType, "ready")
+						print(string.format(L("|cff34eb7a[转化CD]|r %s%s 冷却已就绪！"), who, meta.label))
+					elseif remaining <= WARN_BUFFER and remaining > 0 and not warnedPre[warnKey] then
+						-- 冷却结束前 2 分钟：弹窗 + 声音报警
+						warnedPre[warnKey] = true
+						local msg = string.format(L("%s%s 将在 %s 后就绪！"), who, meta.label, FormatRemaining(remaining))
+						ShowCenterMessage(msg, 1.0, 0.72, 0.16)
+						PlayAlertSound("warning")
+						ShowAlertPopup(charKey, cdType, "pre")
+						print(string.format(L("|cffffaa2b[转化CD-预警]|r %s%s 将在 %s 后就绪！"),
+							who, meta.label, FormatRemaining(remaining)))
+					end
+				end
+			end
+		end
+	end
+end
+
+-- ===================== UI：精美暗金主面板 =====================
+local FRAME_WIDTH = 412
+local HEADER_HEIGHT = 50
+local CARD_HEIGHT = 58
+local CARD_GAP = 8
+local FOOTER_HEIGHT = 24
+
+local SOUND_BTN_ON = {
+	bg    = { 0.08, 0.30, 0.38, 0.94 },
+	hover = { 0.13, 0.42, 0.52, 1.00 },
+	bd    = { 0.34, 0.80, 0.96, 0.85 },
+	txt   = { 0.82, 0.96, 1.00 },
+}
+local SOUND_BTN_OFF = {
+	bg    = { 0.18, 0.19, 0.24, 0.88 },
+	hover = { 0.26, 0.27, 0.34, 0.98 },
+	bd    = { 0.48, 0.50, 0.58, 0.72 },
+	txt   = { 0.62, 0.65, 0.72 },
+}
+
+local function CreateCDCard(parent, cdType)
+	local meta = CD_META[cdType]
+	local card = CreateRoundedFrame("Button", nil, parent)
+	card:SetHeight(CARD_HEIGHT)
+
+	-- 小圆角卡片底板与边框
+	ApplyRoundedStyle(card, 10, 2, 0.11, 0.12, 0.17, 0.94, 0.32, 0.35, 0.44, 0.75)
+
+	-- 左侧圆润内缩彩色状态条（不顶破圆角）
+	card.accentBar = card:CreateTexture(nil, "ARTWORK")
+	card.accentBar:SetPoint("TOPLEFT", card, "TOPLEFT", 4, -7)
+	card.accentBar:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 4, 7)
+	card.accentBar:SetWidth(3)
+	card.accentBar:SetColorTexture(meta.accent[1], meta.accent[2], meta.accent[3], 0.92)
+
+	-- 小圆角图标框
+	card.iconBox = CreateRoundedFrame("Frame", nil, card)
+	card.iconBox:SetSize(38, 38)
+	card.iconBox:SetPoint("LEFT", card, "LEFT", 13, 0)
+	ApplyRoundedStyle(card.iconBox, 8, 2, 0.04, 0.04, 0.06, 0.95, 0.55, 0.48, 0.28, 0.85)
+
+	card.icon = card.iconBox:CreateTexture(nil, "ARTWORK")
+	card.icon:SetPoint("TOPLEFT", card.iconBox, "TOPLEFT", 2, -2)
+	card.icon:SetPoint("BOTTOMRIGHT", card.iconBox, "BOTTOMRIGHT", -2, 2)
+	card.icon:SetTexture(GetCDIcon(cdType))
+	card.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+	-- 名称
+	card.nameText = card:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	card.nameText:SetPoint("TOPLEFT", card.iconBox, "TOPRIGHT", 10, -1)
+	SetFontSize(card.nameText, 13, "")
+	card.nameText:SetText(meta.label)
+	card.nameText:SetTextColor(0.98, 0.95, 0.88)
+
+	-- 时长小标签
+	card.tagText = card:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	card.tagText:SetPoint("LEFT", card.nameText, "RIGHT", 6, 0)
+	SetFontSize(card.tagText, 10.5, "")
+	card.tagText:SetText(meta.tag)
+	card.tagText:SetTextColor(0.56, 0.60, 0.68)
+
+	-- 右侧主状态 / 剩余时间
+	card.timeText = card:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	card.timeText:SetPoint("TOPRIGHT", card, "TOPRIGHT", -12, -10)
+	SetFontSize(card.timeText, 12.5, "")
+	card.timeText:SetJustifyH("RIGHT")
+
+	-- 第二行：就绪时间点 / 描述
+	card.subText = card:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	card.subText:SetPoint("TOPLEFT", card.nameText, "BOTTOMLEFT", 0, -4)
+	card.subText:SetPoint("RIGHT", card, "RIGHT", -12, 0)
+	SetFontSize(card.subText, 11, "")
+	card.subText:SetJustifyH("LEFT")
+	card.subText:SetTextColor(0.62, 0.66, 0.74)
+
+	-- 底部精致进度条
+	card.barBg = card:CreateTexture(nil, "ARTWORK")
+	card.barBg:SetPoint("BOTTOMLEFT", card.iconBox, "BOTTOMRIGHT", 10, 0)
+	card.barBg:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -12, 10)
+	card.barBg:SetHeight(4)
+	card.barBg:SetColorTexture(0.04, 0.05, 0.08, 0.95)
+
+	card.bar = CreateFrame("StatusBar", nil, card)
+	card.bar:SetAllPoints(card.barBg)
+	card.bar:SetStatusBarTexture("Interface\\Buttons\\WHITE8x8")
+	card.bar:SetMinMaxValues(0, 1)
+	card.bar:SetValue(0)
+	card.bar:SetStatusBarColor(meta.accent[1], meta.accent[2], meta.accent[3], 0.95)
+
+	-- 悬停高亮与详细 Tooltip
+	card:SetScript("OnEnter", function(self)
+		self:SetRoundedBgColor(0.16, 0.18, 0.25, 0.98)
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+		GameTooltip:AddLine(meta.label, 1, 0.84, 0.28)
+		GameTooltip:AddLine(meta.desc, 0.72, 0.76, 0.84)
+		GameTooltip:AddLine(" ")
+		local db = GetDB()
+		local startTime = db[cdType]
+		if startTime then
+			local rem = (startTime + CD[cdType]) - time()
+			GameTooltip:AddDoubleLine(L("上次使用："), date("%m/%d %H:%M:%S", startTime), 0.75, 0.75, 0.75, 1, 1, 1)
+			GameTooltip:AddDoubleLine(L("就绪时间："), FormatReadyTime(startTime + CD[cdType]), 0.75, 0.75, 0.75, 0.35, 0.95, 0.55)
+			GameTooltip:AddDoubleLine(L("当前状态："), rem <= 0 and L("已就绪") or (L("剩余 ") .. FormatRemaining(rem)),
+				0.75, 0.75, 0.75, rem <= 0 and 0.2 or 1, rem <= 0 and 0.95 or 0.85, rem <= 0 and 0.45 or 0.3)
+		else
+			GameTooltip:AddLine(L("当前角色尚无冷却记录"), 0.65, 0.65, 0.65)
+		end
+		GameTooltip:AddLine(" ")
+		GameTooltip:AddLine(L("Shift + 左键：手动立即记录一次CD"), 0.55, 0.80, 1.0)
+		GameTooltip:Show()
+	end)
+	card:SetScript("OnLeave", function(self)
+		self:SetRoundedBgColor(0.11, 0.12, 0.17, 0.94)
+		GameTooltip:Hide()
+	end)
+
+	-- 支持拖动主窗口 & Shift+左键手动记录 & 右键隐藏
+	card:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+	card:RegisterForDrag("LeftButton")
+	card:SetScript("OnDragStart", function()
+		if TransmuteCDStatusFrame then TransmuteCDStatusFrame:StartMoving() end
+	end)
+	card:SetScript("OnDragStop", function()
+		if TransmuteCDStatusFrame then
+			TransmuteCDStatusFrame:StopMovingOrSizing()
+			local point, _, relPoint, x, y = TransmuteCDStatusFrame:GetPoint()
+			GetSettings().pos = { point = point, relPoint = relPoint, x = x, y = y }
+		end
+	end)
+	card:SetScript("OnClick", function(_, button)
+		if button == "RightButton" then
+			ToggleFrame()
+		elseif button == "LeftButton" and IsShiftKeyDown and IsShiftKeyDown() then
+			RecordCD(cdType)
+		end
+	end)
+
+	return card
+end
+
+local function CreateStatusFrame()
+	if TransmuteCDStatusFrame then return TransmuteCDStatusFrame end
+
+	local baseHeight = HEADER_HEIGHT + (#CD_ORDER * CARD_HEIGHT) + ((#CD_ORDER - 1) * CARD_GAP) + 22 + FOOTER_HEIGHT
+	local f = CreateRoundedFrame("Frame", "TransmuteCDStatusFrame", UIParent)
+	f:SetSize(FRAME_WIDTH, baseHeight)
+	f.baseHeight = baseHeight
+
+	local savedPos = GetSettings().pos
+	if savedPos and savedPos.point then
+		f:SetPoint(savedPos.point, UIParent, savedPos.relPoint or savedPos.point, savedPos.x or 0, savedPos.y or 0)
+	else
+		f:SetPoint("CENTER", UIParent, "CENTER", 0, 50)
+	end
+
+	f:SetFrameStrata("MEDIUM")
+	f:EnableMouse(true)
+	f:SetMovable(true)
+	f:SetClampedToScreen(true)
+	f:RegisterForDrag("LeftButton")
+	f:SetScript("OnDragStart", function(self) self:StartMoving() end)
+	f:SetScript("OnDragStop", function(self)
+		self:StopMovingOrSizing()
+		local point, _, relPoint, x, y = self:GetPoint()
+		GetSettings().pos = { point = point, relPoint = relPoint, x = x, y = y }
+	end)
+
+	-- 小圆角外阴影
+	f.shadow = CreateRoundedFrame("Frame", nil, f)
+	f.shadow:SetFrameLevel(math.max(1, f:GetFrameLevel() - 1))
+	f.shadow:SetPoint("TOPLEFT", f, "TOPLEFT", -4, 4)
+	f.shadow:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 4, -4)
+	ApplyRoundedStyle(f.shadow, 14, 4, 0, 0, 0, 0.52, 0, 0, 0, 0.62)
+
+	-- 黑曜石小圆角主面板 + 鎏金圆角边框
+	ApplyRoundedStyle(f, 13, 3, 0.06, 0.07, 0.11, 0.96, 0.84, 0.66, 0.26, 0.90)
+
+	-- 顶栏柔和渐变光泽（内缩在圆角内）
+	f.headerBg = f:CreateTexture(nil, "ARTWORK", nil, -1)
+	f.headerBg:SetPoint("TOPLEFT", f, "TOPLEFT", 4, -4)
+	f.headerBg:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -4)
+	f.headerBg:SetHeight(HEADER_HEIGHT - 4)
+	SetVerticalGradient(f.headerBg, 0.14, 0.13, 0.20, 0.72, 0.06, 0.07, 0.11, 0.0)
+
+	-- 顶栏底部分隔金线
+	f.headerLine = f:CreateTexture(nil, "ARTWORK")
+	f.headerLine:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -HEADER_HEIGHT)
+	f.headerLine:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -HEADER_HEIGHT)
+	f.headerLine:SetHeight(1)
+	f.headerLine:SetColorTexture(0.85, 0.68, 0.26, 0.42)
+
+	-- 徽章图标（小圆角框）
+	f.emblemBox = CreateRoundedFrame("Frame", nil, f)
+	f.emblemBox:SetSize(28, 28)
+	f.emblemBox:SetPoint("TOPLEFT", f, "TOPLEFT", 13, -11)
+	ApplyRoundedStyle(f.emblemBox, 7, 1, 0.04, 0.04, 0.06, 0.9, 0.85, 0.68, 0.26, 0.85)
+
+	f.emblem = f.emblemBox:CreateTexture(nil, "OVERLAY")
+	f.emblem:SetPoint("TOPLEFT", f.emblemBox, "TOPLEFT", 2, -2)
+	f.emblem:SetPoint("BOTTOMRIGHT", f.emblemBox, "BOTTOMRIGHT", -2, 2)
+	f.emblem:SetTexture("Interface\\Icons\\INV_Misc_StoneTablet_05")
+	f.emblem:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+	-- 标题与角色名
+	f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	f.title:SetPoint("TOPLEFT", f.emblemBox, "TOPRIGHT", 8, -1)
+	SetFontSize(f.title, 13, "")
+	f.title:SetText(L("转化 & 潜心研究 CD"))
+	f.title:SetTextColor(1.0, 0.84, 0.34)
+
+	f.charName = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.charName:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -2)
+	SetFontSize(f.charName, 10.5, "")
+	f.charName:SetTextColor(0.68, 0.75, 0.86)
+
+	-- 顶栏右侧小圆角彩色功能按钮（小字号 + 各自独立配色底色）
+	f.closeBtn = CreateStyledButton(f, 22, 21, "×", {
+		bg = { 0.36, 0.11, 0.14, 0.92 },
+		hover = { 0.56, 0.17, 0.21, 1.0 },
+		bd = { 0.90, 0.38, 0.40, 0.82 },
+		txt = { 1.0, 0.86, 0.86 },
+		fontSize = 11,
+	})
+	f.closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -11, -14)
+	f.closeBtn.tooltipText = L("隐藏面板")
+	f.closeBtn.tooltipSub = L("也可以右键点击面板快速隐藏")
+	f.closeBtn:SetScript("OnClick", function() ToggleFrame() end)
+
+	f.soundBtn = CreateStyledButton(f, 38, 21, L("音效"), {
+		bg = SOUND_BTN_ON.bg,
+		hover = SOUND_BTN_ON.hover,
+		bd = SOUND_BTN_ON.bd,
+		txt = SOUND_BTN_ON.txt,
+		fontSize = 10,
+	})
+	f.soundBtn:SetPoint("RIGHT", f.closeBtn, "LEFT", -5, 0)
+	f.soundBtn.tooltipText = L("报警音效开关")
+	f.soundBtn.tooltipSub = L("点击切换冷却2分钟预警与就绪时的声音报警")
+	f.soundBtn:SetScript("OnClick", function()
+		local s = GetSettings()
+		s.soundEnabled = not s.soundEnabled
+		UpdateStatusFrame()
+		if s.soundEnabled then
+			PlaySoundOnce("ready")
+		end
+	end)
+
+	f.testBtn = CreateStyledButton(f, 38, 21, L("测试"), {
+		bg = { 0.38, 0.27, 0.08, 0.94 },
+		hover = { 0.54, 0.38, 0.12, 1.0 },
+		bd = { 0.96, 0.76, 0.26, 0.88 },
+		txt = { 1.0, 0.93, 0.74 },
+		fontSize = 10,
+	})
+	f.testBtn:SetPoint("RIGHT", f.soundBtn, "LEFT", -5, 0)
+	f.testBtn.tooltipText = L("测试 2 分钟预警弹窗")
+	f.testBtn.tooltipSub = L("立即预览弹窗效果并试听报警音效")
+	f.testBtn:SetScript("OnClick", function()
+		PlayAlertSound("warning")
+		ShowAlertPopup(GetCharKey(), "research", "pre", 119)
+	end)
+
+	f.altsBtn = CreateStyledButton(f, 44, 21, L("多角色"), {
+		bg = { 0.26, 0.16, 0.42, 0.94 },
+		hover = { 0.38, 0.24, 0.58, 1.0 },
+		bd = { 0.72, 0.54, 0.98, 0.88 },
+		txt = { 0.92, 0.86, 1.0 },
+		fontSize = 10,
+	})
+	f.altsBtn:SetPoint("RIGHT", f.testBtn, "LEFT", -4, 0)
+	f.altsBtn.tooltipText = L("展开 / 收起多角色总览")
+	f.altsBtn.tooltipSub = L("查看本账号下其他角色的冷却进度")
+	f.altsBtn:SetScript("OnClick", function()
+		if f.activeTab == "prep" then
+			f.activeTab = "cd"
+		else
+			local s = GetSettings()
+			s.showAlts = not s.showAlts
+		end
+		UpdateStatusFrame()
+	end)
+
+	f.prepBtn = CreateStyledButton(f, 36, 21, L("备品"), {
+		bg = { 0.08, 0.32, 0.21, 0.94 },
+		hover = { 0.13, 0.46, 0.30, 1.0 },
+		bd = { 0.28, 0.88, 0.56, 0.88 },
+		txt = { 0.84, 1.0, 0.90 },
+		fontSize = 10,
+	})
+	f.prepBtn:SetPoint("RIGHT", f.altsBtn, "LEFT", -4, 0)
+	f.prepBtn.tooltipText = L("出门备品 & 拍卖行性价比 Top 3")
+	f.prepBtn.tooltipSub = L("按当前职业、等级、已学专业检查背包并推荐无冲突高性价比消耗品")
+	f.prepBtn:SetScript("OnClick", function()
+		f.activeTab = (f.activeTab == "prep") and "cd" or "prep"
+		UpdateStatusFrame()
+	end)
+	f.activeTab = "cd"
+
+	-- 所有 CD 监控卡片（运行时按当前角色拥有的专业动态排布，未学习的不显示）
+	f.cards = {}
+	local topY = -(HEADER_HEIGHT + 11)
+	for _, cdType in ipairs(CD_ORDER) do
+		local card = CreateCDCard(f, cdType)
+		f.cards[cdType] = card
+	end
+
+	-- 当角色未学习任何相关专业时的精致占位提示卡片
+	f.emptyCard = CreateRoundedFrame("Frame", nil, f)
+	f.emptyCard:SetHeight(52)
+	f.emptyCard:SetPoint("TOPLEFT", f, "TOPLEFT", 12, topY)
+	f.emptyCard:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, topY)
+	ApplyRoundedStyle(f.emptyCard, 10, 2, 0.10, 0.11, 0.15, 0.90, 0.28, 0.30, 0.38, 0.70)
+	f.emptyCard.title = f.emptyCard:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	f.emptyCard.title:SetPoint("TOP", f.emptyCard, "TOP", 0, -11)
+	SetFontSize(f.emptyCard.title, 12, "")
+	f.emptyCard.title:SetText(L("当前角色：无相关专业技能"))
+	f.emptyCard.title:SetTextColor(0.68, 0.72, 0.80)
+	f.emptyCard.sub = f.emptyCard:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.emptyCard.sub:SetPoint("TOP", f.emptyCard.title, "BOTTOM", 0, -4)
+	SetFontSize(f.emptyCard.sub, 10, "")
+	f.emptyCard.sub:SetText(L("未检测到炼金 / 制皮 / 裁缝 / 潜心研究，可点「多角色」查看小号"))
+	f.emptyCard.sub:SetTextColor(0.48, 0.52, 0.60)
+	f.emptyCard:Hide()
+
+	-- 可折叠的多角色总览区
+	f.altSection = CreateFrame("Frame", nil, f)
+	f.altSection:Hide()
+
+	f.altDivider = f.altSection:CreateTexture(nil, "ARTWORK")
+	f.altDivider:SetPoint("TOPLEFT", f.altSection, "TOPLEFT", 0, 0)
+	f.altDivider:SetPoint("TOPRIGHT", f.altSection, "TOPRIGHT", 0, 0)
+	f.altDivider:SetHeight(1)
+	f.altDivider:SetColorTexture(0.78, 0.62, 0.24, 0.35)
+
+	f.altTitle = f.altSection:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.altTitle:SetPoint("TOPLEFT", f.altSection, "TOPLEFT", 2, -6)
+	SetFontSize(f.altTitle, 11, "")
+	f.altTitle:SetText(L("其他角色总览"))
+	f.altTitle:SetTextColor(0.95, 0.80, 0.35)
+
+	f.altRows = {}
+
+	-- 出门备品 & 拍卖行性价比 Top 3 视图容器
+	f.prepBox = CreateFrame("Frame", nil, f)
+	f.prepBox:SetPoint("TOPLEFT", f, "TOPLEFT", 12, topY)
+	f.prepBox:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, topY)
+	f.prepBox:Hide()
+
+	f.prepTopTitle = f.prepBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.prepTopTitle:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 2, 0)
+	SetFontSize(f.prepTopTitle, 11, "")
+	f.prepTopTitle:SetText(L("◆ 当前等级最实用 Top 3（无冲突 · 实时AH价）"))
+	f.prepTopTitle:SetTextColor(1.0, 0.84, 0.34)
+
+	f.prepAHBadge = f.prepBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.prepAHBadge:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", -66, 0)
+	SetFontSize(f.prepAHBadge, 9.5, "")
+
+	f.prepBuyAllBtn = CreateStyledButton(f.prepBox, 60, 17, L("一键补齐"), {
+		bg = { 0.38, 0.27, 0.08, 0.94 },
+		hover = { 0.54, 0.38, 0.12, 1.0 },
+		bd = { 0.96, 0.76, 0.26, 0.88 },
+		txt = { 1.0, 0.94, 0.76 },
+		fontSize = 9.5,
+	})
+	f.prepBuyAllBtn:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, 2)
+	f.prepBuyAllBtn.tooltipText = L("一键生成精确补货清单")
+	f.prepBuyAllBtn.tooltipSub = L("打开拍卖行时点击：自动将所有不满1组的物品及精确缺口数量送入 Auctionator 临时购物清单")
+	f.prepBuyAllBtn:SetScript("OnClick", function()
+		if not ns.PrepAdvisor then return end
+		if not ns.PrepAdvisor.IsAHOpen() then
+			print(L("|cffffd154[转化CD]|r 请先打开拍卖行，再点击「一键补齐」生成精确数量购物清单。"))
+			return
+		end
+		local res = ns.PrepAdvisor.Evaluate()
+		local ok, n = ns.PrepAdvisor.SearchAllMissingAtAH(res)
+		if ok and n == 0 then
+			print(L("|cff34eb7a[出门备品]|r 所有推荐备品均已满组，无需补货！"))
+		elseif ok then
+			print(string.format(L("|cff34eb7a[出门备品]|r 已将 %d 项缺口（含精确补货数量）送入 Auctionator 临时购物清单。"), n))
+		end
+	end)
+
+	-- Top 3 无冲突槽位卡片（每个槽位展示前 2 最合适选项：首选 + 备选）
+	local RANK_COLORS = {
+		{ 1.00, 0.82, 0.24 }, -- #1 金
+		{ 0.78, 0.84, 0.92 }, -- #2 银
+		{ 0.86, 0.56, 0.32 }, -- #3 铜
+	}
+	f.prepTopCards = {}
+	for i = 1, 3 do
+		local c = CreateRoundedFrame("Frame", nil, f.prepBox)
+		local rc = RANK_COLORS[i]
+		ApplyRoundedStyle(c, 9, 2, 0.10, 0.11, 0.16, 0.94, rc[1] * 0.72, rc[2] * 0.72, rc[3] * 0.72, 0.72)
+
+		c.slotHeader = c:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		c.slotHeader:SetPoint("TOPLEFT", c, "TOPLEFT", 9, -6)
+		SetFontSize(c.slotHeader, 10, "")
+		c.slotHeader:SetTextColor(rc[1], rc[2], rc[3])
+
+		c.optionRows = {}
+		for optIdx = 1, 2 do
+			local row = CreateFrame("Button", nil, c)
+			row:SetHeight(32)
+			row:SetPoint("TOPLEFT", c, "TOPLEFT", 4, -20 - (optIdx - 1) * 33)
+			row:SetPoint("TOPRIGHT", c, "TOPRIGHT", -4, -20 - (optIdx - 1) * 33)
+
+			row.hl = row:CreateTexture(nil, "HIGHLIGHT")
+			row.hl:SetAllPoints(row)
+			row.hl:SetColorTexture(1, 1, 1, 0.06)
+
+			row.tagTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+			row.tagTxt:SetPoint("LEFT", row, "LEFT", 5, 0)
+			SetFontSize(row.tagTxt, 9.5, "")
+			row.tagTxt:SetText(optIdx == 1 and "①" or "②")
+			row.tagTxt:SetTextColor(optIdx == 1 and rc[1] or 0.62, optIdx == 1 and rc[2] or 0.66, optIdx == 1 and rc[3] or 0.74)
+
+			row.iconBox = CreateRoundedFrame("Frame", nil, row)
+			row.iconBox:SetSize(24, 24)
+			row.iconBox:SetPoint("LEFT", row, "LEFT", 20, 0)
+			ApplyRoundedStyle(row.iconBox, 6, 1, 0.04, 0.04, 0.06, 0.95, rc[1] * 0.7, rc[2] * 0.7, rc[3] * 0.7, 0.80)
+			row.icon = row.iconBox:CreateTexture(nil, "ARTWORK")
+			row.icon:SetPoint("TOPLEFT", row.iconBox, "TOPLEFT", 2, -2)
+			row.icon:SetPoint("BOTTOMRIGHT", row.iconBox, "BOTTOMRIGHT", -2, 2)
+			row.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+			row.nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+			row.nameTxt:SetPoint("TOPLEFT", row.iconBox, "TOPRIGHT", 6, -1)
+			SetFontSize(row.nameTxt, 11, "")
+			row.nameTxt:SetTextColor(optIdx == 1 and 0.98 or 0.84, optIdx == 1 and 0.95 or 0.86, optIdx == 1 and 0.88 or 0.92)
+
+			row.effectTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+			row.effectTxt:SetPoint("TOPLEFT", row.nameTxt, "BOTTOMLEFT", 0, -1)
+			SetFontSize(row.effectTxt, 9.5, "")
+			row.effectTxt:SetTextColor(0.60, 0.66, 0.76)
+
+			row.priceTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+			row.priceTxt:SetPoint("TOPRIGHT", row, "TOPRIGHT", -6, -3)
+			SetFontSize(row.priceTxt, 9.5, "")
+			row.priceTxt:SetJustifyH("RIGHT")
+
+			row.bagTxt = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+			row.bagTxt:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -6, 3)
+			SetFontSize(row.bagTxt, 9.5, "")
+			row.bagTxt:SetJustifyH("RIGHT")
+
+			row:SetScript("OnEnter", function(self)
+				GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+				if self._itemID then
+					GameTooltip:SetHyperlink("item:" .. self._itemID)
+				elseif self._searchName then
+					GameTooltip:SetText(self._searchName, 1, 0.86, 0.35)
+				end
+				GameTooltip:AddLine(" ")
+				if self._matDetails and #self._matDetails > 0 and ns.PrepAdvisor then
+					GameTooltip:AddLine(L("制作材料成本明细："), 1, 0.84, 0.34)
+					for _, m in ipairs(self._matDetails) do
+						local pStr = m.price and ns.PrepAdvisor.FormatMoneyCompact(m.price * m.qty) or L("待扫AH")
+						GameTooltip:AddDoubleLine(string.format("  %s x%d", m.name, m.qty), pStr, 0.82, 0.86, 0.92, 0.95, 0.92, 0.80)
+					end
+					if self._matCost then
+						GameTooltip:AddDoubleLine(L("  材料总成本："), ns.PrepAdvisor.FormatMoneyCompact(self._matCost), 0.72, 0.95, 0.78, 0.35, 0.95, 0.55)
+					end
+					GameTooltip:AddLine(" ")
+				end
+				if ns.PrepAdvisor and ns.PrepAdvisor.IsAHOpen() then
+					if self._needQty and self._needQty > 0 then
+						GameTooltip:AddLine(string.format(L("左键点击：拍卖行精准搜购 %d 个（自动填好数量）"), self._needQty), 0.35, 0.95, 0.55)
+					else
+						GameTooltip:AddLine(L("左键点击：在拍卖行一键精准搜索"), 0.35, 0.95, 0.55)
+					end
+				else
+					GameTooltip:AddLine(L("打开拍卖行后点击此行可一键按缺口数量搜索购买"), 0.65, 0.72, 0.82)
+				end
+				GameTooltip:Show()
+			end)
+			row:SetScript("OnLeave", function()
+				GameTooltip:Hide()
+			end)
+			row:SetScript("OnClick", function(self)
+				if self._searchName and ns.PrepAdvisor then
+					if not ns.PrepAdvisor.SearchAtAH(self._searchName, self._needQty) then
+						print(L("|cffffd154[转化CD]|r 请先打开拍卖行再点击「") .. self._searchName .. L("」一键搜索。"))
+					end
+				end
+			end)
+			c.optionRows[optIdx] = row
+		end
+		f.prepTopCards[i] = c
+	end
+
+	-- 必备补给 + 营地设施清单行池
+	f.prepSubDiv = f.prepBox:CreateTexture(nil, "ARTWORK")
+	f.prepSubDiv:SetHeight(1)
+	f.prepSubDiv:SetColorTexture(0.78, 0.62, 0.24, 0.32)
+
+	f.prepEssTitle = f.prepBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	SetFontSize(f.prepEssTitle, 11, "")
+	f.prepEssTitle:SetTextColor(0.55, 0.85, 1.0)
+
+	f.prepRaidTitle = f.prepBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	SetFontSize(f.prepRaidTitle, 11, "")
+	f.prepRaidTitle:SetTextColor(1.0, 0.80, 0.36)
+
+	f.prepCampTitle = f.prepBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	SetFontSize(f.prepCampTitle, 11, "")
+	f.prepCampTitle:SetTextColor(0.42, 0.94, 0.68)
+
+	f.prepRows = {}
+
+	-- 底部提示栏（小字号 + 严格限定左右边距，永不超出框体）
+	f.hint = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.hint:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 8)
+	f.hint:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 8)
+	f.hint:SetJustifyH("CENTER")
+	SetFontSize(f.hint, 9.5, "")
+	f.hint:SetText(L("冷却前2分钟弹窗+音效报警 · Shift+左键手动记录 · 右键隐藏"))
+	f.hint:SetTextColor(0.50, 0.55, 0.64)
+
+	f:SetScript("OnMouseDown", function(self, button)
+		if button == "RightButton" then
+			ToggleFrame()
+		end
+	end)
+
+	return f
+end
+
+-- ===================== UI 刷新 =====================
+local function AcquirePrepRow(f, idx)
+	if not f.prepRows[idx] then
+		local r = CreateFrame("Button", nil, f.prepBox)
+		r:SetHeight(18)
+		r.left = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.left:SetPoint("LEFT", r, "LEFT", 4, 0)
+		SetFontSize(r.left, 10.5, "")
+		r.left:SetJustifyH("LEFT")
+
+		r.right = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.right:SetPoint("RIGHT", r, "RIGHT", -4, 0)
+		SetFontSize(r.right, 10.5, "")
+		r.right:SetJustifyH("RIGHT")
+
+		r.hl = r:CreateTexture(nil, "HIGHLIGHT")
+		r.hl:SetAllPoints(r)
+		r.hl:SetColorTexture(1, 1, 1, 0.06)
+
+		r:SetScript("OnClick", function(self)
+			if self._searchName and ns.PrepAdvisor then
+				if not ns.PrepAdvisor.SearchAtAH(self._searchName, self._needQty) then
+					print(L("|cffffd154[转化CD]|r 打开拍卖行后点击「") .. self._searchName .. L("」可一键按缺口数量搜索。"))
+				end
+			end
+		end)
+		f.prepRows[idx] = r
+	end
+	return f.prepRows[idx]
+end
+
+-- 团本必备分类配色（合剂金 / 药剂蓝）
+local RAID_KIND_COLOR = {
+	flask  = "|cffffd154",
+	elixir = "|cff9ad0ff",
+}
+
+-- 团本档用两行紧凑行：上行「分类 · 名称 …… 状态」，下行「效果 · 料成本」
+local function AcquireRaidRow(f, idx)
+	f.prepRaidRows = f.prepRaidRows or {}
+	if not f.prepRaidRows[idx] then
+		local r = CreateFrame("Button", nil, f.prepBox)
+		r:SetHeight(26)
+
+		r.top = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.top:SetPoint("TOPLEFT", r, "TOPLEFT", 4, -2)
+		SetFontSize(r.top, 10.5, "")
+		r.top:SetJustifyH("LEFT")
+
+		r.status = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.status:SetPoint("TOPRIGHT", r, "TOPRIGHT", -4, -2)
+		SetFontSize(r.status, 10.5, "")
+		r.status:SetJustifyH("RIGHT")
+
+		r.sub = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.sub:SetPoint("TOPLEFT", r, "TOPLEFT", 16, -14)
+		SetFontSize(r.sub, 9, "")
+		r.sub:SetTextColor(0.60, 0.66, 0.76)
+
+		r.hl = r:CreateTexture(nil, "HIGHLIGHT")
+		r.hl:SetAllPoints(r)
+		r.hl:SetColorTexture(1, 1, 1, 0.06)
+
+		r:SetScript("OnClick", function(self)
+			if self._searchName and ns.PrepAdvisor then
+				if not ns.PrepAdvisor.SearchAtAH(self._searchName, self._needQty) then
+					print(L("|cffffd154[转化CD]|r 打开拍卖行后点击「") .. self._searchName .. L("」可一键按缺口数量搜索。"))
+				end
+			end
+		end)
+		f.prepRaidRows[idx] = r
+	end
+	return f.prepRaidRows[idx]
+end
+
+local function UpdatePrepView(f)
+	local Prep = ns.PrepAdvisor
+	if not Prep then return end
+	local res = Prep.Evaluate()
+
+	f.title:SetText(string.format(L("出门备品 · %s Lv.%d"), res.classLabel, res.level))
+	f.prepBtn.label:SetText(L("返回"))
+	f.prepAHBadge:SetText(res.hasAH and L("|cff34eb7aAH已联动|r") or L("|cff7a8090未连AH|r"))
+	f.hint:SetText(L("拍卖行开启时点击任意项一键搜购 · 仅提示已学专业设施 · 右键隐藏"))
+
+	-- 1. 渲染 Top 3 槽位卡片（每槽位最多 2 项：首选 + 备选）
+	local y = -18
+	for i = 1, 3 do
+		local c = f.prepTopCards[i]
+		local slot = res.top3[i]
+		if slot and slot.items and #slot.items > 0 then
+			local numOpts = #slot.items
+			local cardH = 22 + numOpts * 33 + 3
+			c:ClearAllPoints()
+			c:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 0, y)
+			c:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, y)
+			c:SetHeight(cardH)
+			c.slotHeader:SetText(string.format("#%d %s", i, slot.groupLabel))
+
+			for optIdx = 1, 2 do
+				local row = c.optionRows[optIdx]
+				local item = slot.items[optIdx]
+				if item then
+					local stack = item.stack or 1
+					local need = math.max(0, stack - (item.count or 0))
+					row._itemID = item.id
+					row._searchName = item.name
+					row._needQty = (need > 0) and need or stack
+					row._matCost = item.matCost
+					row._matDetails = item.matDetails
+					row.icon:SetTexture(item.icon)
+					row.nameTxt:SetText(item.name)
+					row.effectTxt:SetText(item.effect)
+
+					local priceStr = Prep.FormatMoney(item.price)
+					if item.matCost and item.matCost > 0 then
+						local cheaper = (item.price and item.matCost < item.price)
+						local matColor = cheaper and "|cff52e58e" or "|cff9aa4b6"
+						priceStr = priceStr .. " " .. matColor .. L("(料 ") .. Prep.FormatMoneyCompact(item.matCost) .. ")|r"
+					end
+					row.priceTxt:SetText(priceStr)
+
+					if item.ok then
+						row.bagTxt:SetText(L("|cff34eb7a◆ 满组 x") .. item.count .. "|r")
+					elseif item.count > 0 then
+						row.bagTxt:SetText(string.format(L("|cffffaa2b▲ 补%d (%d/%d)|r"), need, item.count, stack))
+					else
+						row.bagTxt:SetText(string.format(L("|cffff7777× 缺%d (0/%d)|r"), stack, stack))
+					end
+					row:Show()
+				else
+					row:Hide()
+				end
+			end
+			c:Show()
+			y = y - cardH - 6
+		else
+			c:Hide()
+		end
+	end
+
+	y = y - 2
+
+	-- 分隔线
+	f.prepSubDiv:ClearAllPoints()
+	f.prepSubDiv:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 0, y)
+	f.prepSubDiv:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, y)
+	y = y - 8
+
+	for _, r in ipairs(f.prepRows) do r:Hide() end
+	local rowIdx = 0
+
+	-- 2. 必备补给（红瓶/蓝瓶/绷带/职业耗材）
+	f.prepEssTitle:ClearAllPoints()
+	f.prepEssTitle:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 2, y)
+	f.prepEssTitle:SetText(L("◆ 必备补给（当前等级）"))
+	f.prepEssTitle:Show()
+	y = y - 16
+
+	for _, e in ipairs(res.essentials) do
+		rowIdx = rowIdx + 1
+		local r = AcquirePrepRow(f, rowIdx)
+		local stack = e.stack or 1
+		local need = math.max(0, stack - (e.count or 0))
+		r._searchName = e.searchName
+		r._needQty = (need > 0) and need or stack
+		r:ClearAllPoints()
+		r:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 0, y)
+		r:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, y)
+		local matTag = ""
+		if e.matCost and e.matCost > 0 then
+			local cheaper = (e.price and e.matCost < e.price)
+			local mc = cheaper and "|cff52e58e" or "|cff8892a4"
+			matTag = " " .. mc .. L("(料") .. Prep.FormatMoneyCompact(e.matCost) .. ")|r"
+		end
+		r.left:SetText(string.format(L("|cff9aa4b6%s：|r|cffffffff%s|r%s"), e.label, e.name, matTag))
+		if e.ok then
+			r.right:SetText(L("|cff34eb7a◆ 满组 x") .. e.count .. "|r")
+		elseif e.count > 0 then
+			r.right:SetText(string.format(L("|cffffaa2b▲ 补%d (%d/%d)|r"), need, e.count, stack))
+		else
+			r.right:SetText(string.format(L("|cffff7777× 缺%d (0/%d)|r"), stack, stack))
+		end
+		r:Show()
+		y = y - 18
+	end
+
+	-- 3. 团本必备（合剂 / 药剂 / 应急药水，按职责）
+	f.prepRaidRows = f.prepRaidRows or {}
+	for _, r in ipairs(f.prepRaidRows) do r:Hide() end
+	if res.raid and #res.raid > 0 then
+		y = y - 6
+		f.prepRaidTitle:ClearAllPoints()
+		f.prepRaidTitle:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 2, y)
+		f.prepRaidTitle:SetText(L("◆ 团本必备（合剂择一 · 按职责）"))
+		f.prepRaidTitle:Show()
+		y = y - 16
+
+		for i, e in ipairs(res.raid) do
+			local r = AcquireRaidRow(f, i)
+			local carry = e.carry or 1
+			local need = math.max(0, carry - (e.count or 0))
+			r._searchName = e.searchName
+			r._needQty = (need > 0) and need or carry
+			r:ClearAllPoints()
+			r:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 0, y)
+			r:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, y)
+
+			local col = RAID_KIND_COLOR[e.kind] or "|cff9aa4b6"
+			r.top:SetText(string.format("%s%s|r |cffffffff%s|r", col, e.kindLabel, e.name))
+
+			local sub = "|cff8892a4" .. e.effect .. "|r"
+			if e.matCost and e.matCost > 0 then
+				local cheaper = (e.price and e.matCost < e.price)
+				local mc = cheaper and "|cff52e58e" or "|cff8892a4"
+				sub = sub .. "  " .. mc .. L("(料") .. Prep.FormatMoneyCompact(e.matCost) .. ")|r"
+			end
+			r.sub:SetText(sub)
+
+			if e.ok then
+				r.status:SetText(L("|cff34eb7a◆ 备齐 x") .. e.count .. "|r")
+			elseif e.count > 0 then
+				r.status:SetText(string.format(L("|cffffaa2b▲ 补%d (%d/%d)|r"), need, e.count, carry))
+			else
+				r.status:SetText(string.format(L("|cffff7777× 缺%d (0/%d)|r"), carry, carry))
+			end
+			r:Show()
+			y = y - 26
+		end
+	else
+		f.prepRaidTitle:Hide()
+	end
+
+	-- 4. 营地/帐篷设施（严格按已学专业）
+	if #res.camp > 0 then
+		y = y - 6
+		f.prepCampTitle:ClearAllPoints()
+		f.prepCampTitle:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 2, y)
+		f.prepCampTitle:SetText(L("◆ 营地 / 帐篷设施（已学专业）"))
+		f.prepCampTitle:Show()
+		y = y - 16
+
+		for _, c in ipairs(res.camp) do
+			rowIdx = rowIdx + 1
+			local r = AcquirePrepRow(f, rowIdx)
+			r._searchName = c.searchName
+			r._needQty = 1
+			r:ClearAllPoints()
+			r:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 0, y)
+			r:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, y)
+			r.left:SetText(string.format("|cff7ae8a4%s|r · |cffffffff%s|r |cff8892a4(%s)|r", c.prof, c.item, c.buff))
+			if c.ok then
+				r.right:SetText(L("|cff34eb7a◆ 已带|r"))
+			else
+				r.right:SetText(L("|cffff7777× 缺少|r"))
+			end
+			r:Show()
+			y = y - 18
+		end
+	else
+		f.prepCampTitle:Hide()
+	end
+
+	local contentH = math.abs(y) + 8
+	f.prepBox:SetHeight(contentH)
+	f:SetHeight(HEADER_HEIGHT + contentH + 22 + FOOTER_HEIGHT)
+end
+
+UpdateStatusFrame = function()
+	local f = TransmuteCDStatusFrame
+	if not f then return end
+
+	local settings = GetSettings()
+	local curKey = GetCharKey() or ""
+	local displayChar = ExtractCharName(curKey)
+	f.charName:SetText(displayChar ~= "" and displayChar or curKey)
+
+	-- 更新顶栏音效按钮状态与底色
+	if settings.soundEnabled then
+		f.soundBtn.label:SetText(L("音效"))
+		f.soundBtn:SetStyleColors(SOUND_BTN_ON.bg, SOUND_BTN_ON.hover, SOUND_BTN_ON.bd, SOUND_BTN_ON.txt)
+	else
+		f.soundBtn.label:SetText(L("静音"))
+		f.soundBtn:SetStyleColors(SOUND_BTN_OFF.bg, SOUND_BTN_OFF.hover, SOUND_BTN_OFF.bd, SOUND_BTN_OFF.txt)
+	end
+
+	-- 若当前在「出门备品」视图
+	if f.activeTab == "prep" then
+		for _, cdType in ipairs(CD_ORDER) do f.cards[cdType]:Hide() end
+		f.emptyCard:Hide()
+		f.altSection:Hide()
+		f.prepBox:Show()
+		UpdatePrepView(f)
+		return
+	end
+
+	-- 切回「CD监控」视图
+	f.prepBox:Hide()
+	f.title:SetText(L("转化 & 潜心研究 CD"))
+	f.prepBtn.label:SetText(L("备品"))
+	f.hint:SetText(L("冷却前2分钟弹窗+音效报警 · Shift+左键手动记录 · 右键隐藏"))
+
+	-- 统计其他角色就绪数量，给"多角色"按钮加标记
+	local altList = {}
+	local altReadyCount = 0
+	for charKey, data in pairs(TransmuteCDDB or {}) do
+		if IsCharEntry(charKey, data) and charKey ~= GetCharKey() then
+			local hasAny = false
+			for _, cdType in ipairs(CD_ORDER) do
+				if data[cdType] then
+					hasAny = true
+					if (data[cdType] + CD[cdType]) - time() <= 0 then
+						altReadyCount = altReadyCount + 1
+					end
+				end
+			end
+			if hasAny then
+				table.insert(altList, { charKey = charKey, data = data })
+			end
+		end
+	end
+	table.sort(altList, function(a, b) return a.charKey < b.charKey end)
+
+	if altReadyCount > 0 then
+		f.altsBtn.label:SetText(L("角色|cff34eb7a●|r"))
+	else
+		f.altsBtn.label:SetText(settings.showAlts and L("收起") or L("多角色"))
+	end
+
+	-- 动态筛选并排布当前角色已学习的专业/技能卡片（未学习的不显示）
+	local topY = -(HEADER_HEIGHT + 11)
+	local visibleTypes = {}
+	for _, cdType in ipairs(CD_ORDER) do
+		local show = (not skillsDetected) or playerLearned[cdType] or (GetRemaining(cdType) ~= nil)
+		if show then
+			table.insert(visibleTypes, cdType)
+		else
+			f.cards[cdType]:Hide()
+		end
+	end
+
+	local cardsHeight
+	if #visibleTypes == 0 then
+		f.emptyCard:Show()
+		cardsHeight = 52
+	else
+		f.emptyCard:Hide()
+		cardsHeight = (#visibleTypes * CARD_HEIGHT) + ((#visibleTypes - 1) * CARD_GAP)
+		for idx, cdType in ipairs(visibleTypes) do
+			local card = f.cards[cdType]
+			local meta = CD_META[cdType]
+			local remaining = GetRemaining(cdType)
+
+			card:ClearAllPoints()
+			card:SetPoint("TOPLEFT", f, "TOPLEFT", 12, topY - (idx - 1) * (CARD_HEIGHT + CARD_GAP))
+			card:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, topY - (idx - 1) * (CARD_HEIGHT + CARD_GAP))
+			card:Show()
+			card.icon:SetTexture(GetCDIcon(cdType))
+
+			if remaining == nil then
+				card.timeText:SetText(L("|cff7a8090未记录|r"))
+				card.subText:SetText(meta.desc)
+				card.bar:SetValue(0)
+				card.bar:SetStatusBarColor(0.35, 0.38, 0.46, 0.6)
+				card.accentBar:SetColorTexture(0.38, 0.40, 0.48, 0.7)
+				card:SetRoundedBorderColor(0.28, 0.30, 0.38, 0.72)
+				card.iconBox:SetRoundedBorderColor(0.42, 0.44, 0.52, 0.75)
+			elseif remaining <= 0 then
+				card.timeText:SetText(L("|cff34eb7a◆ 已就绪|r"))
+				card.subText:SetText(L("|cff7ae8a4可以立即使用！|r"))
+				card.bar:SetValue(1)
+				card.bar:SetStatusBarColor(0.20, 0.90, 0.48, 1.0)
+				card.accentBar:SetColorTexture(0.20, 0.92, 0.48, 1.0)
+				card:SetRoundedBorderColor(0.22, 0.85, 0.48, 0.90)
+				card.iconBox:SetRoundedBorderColor(0.25, 0.92, 0.50, 0.95)
+			elseif remaining <= WARN_BUFFER then
+				local readyTime = GetReadyTime(cdType)
+				card.timeText:SetText("|cffffaa2b▲ " .. FormatRemaining(remaining) .. "|r")
+				card.subText:SetText(L("|cffffbe55即将就绪|r · ") .. FormatReadyTime(readyTime))
+				local pct = math.max(0, math.min(1, 1 - (remaining / CD[cdType])))
+				card.bar:SetValue(pct)
+				card.bar:SetStatusBarColor(1.0, 0.60, 0.16, 1.0)
+				card.accentBar:SetColorTexture(1.0, 0.62, 0.16, 1.0)
+				card:SetRoundedBorderColor(1.0, 0.64, 0.18, 0.95)
+				card.iconBox:SetRoundedBorderColor(1.0, 0.68, 0.22, 0.95)
+			else
+				local readyTime = GetReadyTime(cdType)
+				card.timeText:SetText("|cffffffff" .. FormatRemaining(remaining) .. "|r")
+				card.subText:SetText(L("就绪于 |cffb4bed0") .. FormatReadyTime(readyTime) .. "|r")
+				local pct = math.max(0, math.min(1, 1 - (remaining / CD[cdType])))
+				card.bar:SetValue(pct)
+				card.bar:SetStatusBarColor(meta.accent[1], meta.accent[2], meta.accent[3], 0.95)
+				card.accentBar:SetColorTexture(meta.accent[1], meta.accent[2], meta.accent[3], 0.9)
+				card:SetRoundedBorderColor(0.32, 0.35, 0.44, 0.78)
+				card.iconBox:SetRoundedBorderColor(meta.accent[1] * 0.85, meta.accent[2] * 0.85, meta.accent[3] * 0.85, 0.88)
+			end
+		end
+	end
+
+	local dynBaseHeight = HEADER_HEIGHT + cardsHeight + 22 + FOOTER_HEIGHT
+	f.baseHeight = dynBaseHeight
+
+	-- 刷新多角色折叠区
+	if settings.showAlts then
+		f.altSection:ClearAllPoints()
+		f.altSection:SetPoint("TOPLEFT", f, "TOPLEFT", 12, topY - cardsHeight - 10)
+		f.altSection:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, topY - cardsHeight - 10)
+		f.altSection:Show()
+		local rowHeight = 19
+		local count = math.max(1, #altList)
+		local sectionHeight = 26 + count * rowHeight + 6
+		f.altSection:SetHeight(sectionHeight)
+		f:SetHeight(dynBaseHeight + sectionHeight + 10)
+
+		for _, row in ipairs(f.altRows) do
+			row:Hide()
+		end
+
+		if #altList == 0 then
+			if not f.altRows[1] then
+				f.altRows[1] = f.altSection:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+				SetFontSize(f.altRows[1], 11, "")
+			end
+			f.altRows[1]:ClearAllPoints()
+			f.altRows[1]:SetPoint("TOPLEFT", f.altSection, "TOPLEFT", 4, -24)
+			f.altRows[1]:SetText(L("|cff7a8090暂无其他角色的冷却记录|r"))
+			f.altRows[1]:Show()
+		else
+			for i, item in ipairs(altList) do
+				if not f.altRows[i] then
+					f.altRows[i] = f.altSection:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+					SetFontSize(f.altRows[i], 11, "")
+				end
+				local row = f.altRows[i]
+				row:ClearAllPoints()
+				row:SetPoint("TOPLEFT", f.altSection, "TOPLEFT", 4, -24 - (i - 1) * rowHeight)
+				row:SetPoint("RIGHT", f.altSection, "RIGHT", -4, 0)
+				row:SetJustifyH("LEFT")
+
+				local parts = {}
+				for _, cdType in ipairs(CD_ORDER) do
+					if item.data[cdType] then
+						local rem = (item.data[cdType] + CD[cdType]) - time()
+						table.insert(parts, CD_META[cdType].short .. ":" .. FormatCompact(rem))
+					end
+				end
+				local shortName = item.charKey:match("%-%s*(.+)$") or item.charKey
+				row:SetText(string.format("|cffcfd6e6%s|r  |cff8c96a8%s|r", shortName, table.concat(parts, "  ")))
+				row:Show()
+			end
+		end
+	else
+		f.altSection:Hide()
+		f:SetHeight(f.baseHeight)
+	end
+end
+
+-- ===================== 斜杠命令 =====================
+ToggleFrame = function()
+	local f = TransmuteCDStatusFrame
+	if not f then
+		CreateStatusFrame()
+		f = TransmuteCDStatusFrame
+		if not f then
+			print(L("|cffff4444[转化CD]|r 状态框创建失败"))
+			return
+		end
+	end
+	if f:IsShown() then
+		f:Hide()
+	else
+		f:Show()
+		UpdateStatusFrame()
+	end
+end
+
+SLASH_TRANSMUTECD1 = "/tcd"
+SLASH_TRANSMUTECD2 = "/transmutecd"
+SlashCmdList["TRANSMUTECD"] = function(msg)
+	local raw = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	local rawCmd, arg = raw:match("^(%S*)%s*(.-)$")
+	local cmd = (rawCmd or ""):lower()
+
+	if cmd == "" or cmd == "show" or cmd == "status" then
+		ToggleFrame()
+	elseif cmd == "prep" or cmd == "bag" or cmd == "备品" then
+		local f = TransmuteCDStatusFrame or CreateStatusFrame()
+		if f then
+			f.activeTab = "prep"
+			f:Show()
+			UpdateStatusFrame()
+		end
+	elseif cmd == "arcanite" or cmd == "au" or cmd == "奥金" then
+		RecordCD("arcanite")
+	elseif cmd == "salt" or cmd == "盐" then
+		RecordCD("salt")
+	elseif cmd == "mooncloth" or cmd == "mc" or cmd == "月布" then
+		RecordCD("mooncloth")
+	elseif cmd == "research" or cmd == "rs" or cmd == "潜心" or cmd == "研究" then
+		RecordCD("research")
+	elseif cmd == "test" or cmd == "测试" then
+		PlayAlertSound("warning")
+		ShowAlertPopup(GetCharKey(), "research", "pre", 119)
+		print(L("|cffffd154[转化CD]|r 已触发 2 分钟预警弹窗与报警音效测试。"))
+	elseif cmd == "sound" or cmd == "mute" then
+		local s = GetSettings()
+		s.soundEnabled = not s.soundEnabled
+		print(L("|cffffd154[转化CD]|r 报警音效已") .. (s.soundEnabled and L("|cff34eb7a开启|r") or L("|cffff6666关闭|r")) .. L("。"))
+		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+			UpdateStatusFrame()
+		end
+	elseif cmd == "reset" then
+		local curKey = GetCharKey()
+		if curKey then
+			TransmuteCDDB[curKey] = {}
+			local prefix = curKey .. "|"
+			for k in pairs(warnedPre) do
+				if k:sub(1, #prefix) == prefix then warnedPre[k] = nil end
+			end
+			for k in pairs(warnedReady) do
+				if k:sub(1, #prefix) == prefix then warnedReady[k] = nil end
+			end
+		end
+		print(L("|cffffd154[转化CD]|r 已重置当前角色的所有CD记录。"))
+		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+			UpdateStatusFrame()
+		end
+	elseif cmd == "list" or cmd == "all" then
+		print(L("|cffffd154[转化CD]|r 所有角色CD状态："))
+		local hasAny = false
+		for charKey, data in pairs(TransmuteCDDB or {}) do
+			if IsCharEntry(charKey, data) then
+				local hasEntry = false
+				for _, cdType in ipairs(CD_ORDER) do
+					if data[cdType] then hasEntry = true break end
+				end
+				if hasEntry then
+					hasAny = true
+					local isCurrent = (charKey == GetCharKey())
+					local prefix = isCurrent and "|cff34eb7a►|r " or "  "
+					print(prefix .. charKey .. (isCurrent and L(" (当前)") or ""))
+					for _, cdType in ipairs(CD_ORDER) do
+						local st = data[cdType]
+						if st then
+							local r = (st + CD[cdType]) - time()
+							local statusStr = r <= 0 and L("|cff34eb7a已就绪|r") or FormatRemaining(r)
+							print("    " .. CD_META[cdType].label .. L("：") .. statusStr)
+						end
+					end
+				end
+			end
+		end
+		if not hasAny then
+			print(L("  (暂无任何角色的记录)"))
+		end
+	elseif cmd == "del" or cmd == "delete" or cmd == "remove" then
+		if not arg or arg == "" then
+			print(L("|cffffd154[转化CD]|r 用法：/tcd del 角色名（例如：/tcd del 小机灵）"))
+		else
+			local removed = 0
+			local targetLower = arg:lower()
+			for k, v in pairs(TransmuteCDDB or {}) do
+				if IsCharEntry(k, v) then
+					local cname = ExtractCharName(k)
+					if k:lower() == targetLower or cname:lower() == targetLower then
+						TransmuteCDDB[k] = nil
+						removed = removed + 1
+					end
+				end
+			end
+			if removed > 0 then
+				print(string.format(L("|cffffd154[转化CD]|r 已删除角色 |cff34eb7a%s|r 的记录。"), arg))
+				if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+					UpdateStatusFrame()
+				end
+			else
+				print(string.format(L("|cffffd154[转化CD]|r 未找到角色 %s 的记录。"), arg))
+			end
+		end
+	elseif cmd == "debug" then
+		print(L("|cffffd154[转化CD]|r 诊断信息："))
+		print("  Version = " .. ADDON_VERSION .. "  locale = " .. tostring(ns.locale))
+		print(L("  当前角色: ") .. tostring(GetCharKey()) .. L("  专业检测=") .. tostring(skillsDetected))
+		print("  GetTime() = " .. tostring(GetTime and GetTime()) .. "  time() = " .. tostring(time()))
+		for _, cdType in ipairs(CD_ORDER) do
+			local m = CD_META[cdType]
+			local s, d = QuerySpellCooldown(m.spellID)
+			print(string.format(L("  %s (Spell %d, 已学=%s): start=%s dur=%s"),
+				m.label, m.spellID, tostring(playerLearned[cdType]), tostring(s), tostring(d)))
+			if m.itemID then
+				local is, id = QueryItemCooldown(m.itemID)
+				print(string.format("    Item %d: start=%s dur=%s", m.itemID, tostring(is), tostring(id)))
+			end
+		end
+	elseif cmd == "help" or cmd == "?" then
+		print(L("|cffffd154[转化CD]|r 用法："))
+		print(L("  /tcd           显示/隐藏主面板"))
+		print(L("  /tcd prep      打开出门备品 & 拍卖行性价比Top3"))
+		print(L("  /tcd list      查看所有角色的CD状态"))
+		print(L("  /tcd arcanite  手动记录奥金锭CD"))
+		print(L("  /tcd salt      手动记录精炼石中盐CD"))
+		print(L("  /tcd mooncloth 手动记录月布CD"))
+		print(L("  /tcd research  手动记录潜心研究CD"))
+		print(L("  /tcd test      测试2分钟预警弹窗+报警音效"))
+		print(L("  /tcd sound     开启/关闭报警音效"))
+		print(L("  /tcd del 角色名 删除指定角色的旧记录"))
+		print(L("  /tcd reset     重置当前角色CD"))
+		print(L("  /tcd debug     输出诊断信息"))
+	else
+		print(L("|cffffd154[转化CD]|r 未知命令，输入 /tcd help 查看帮助。"))
+	end
+end
+
+-- ===================== 小地图图标（LibDataBroker） =====================
+local function SetupBroker()
+	local LDB = LibStub and LibStub("LibDataBroker-1.1", true)
+	if not LDB then return end
+	LDB:NewDataObject(ADDON_NAME, {
+		type = "data source",
+		icon = "Interface\\Icons\\INV_Misc_StoneTablet_05",
+		text = L("转化CD"),
+		OnClick = function(_, button)
+			if button == "LeftButton" then
+				ToggleFrame()
+			end
+		end,
+		OnTooltipShow = function(tt)
+			tt:AddLine(L("转化 & 潜心研究 CD"), 1, 0.84, 0.32)
+			local shown = 0
+			for _, cdType in ipairs(CD_ORDER) do
+				if (not skillsDetected) or playerLearned[cdType] or (GetRemaining(cdType) ~= nil) then
+					local rem = GetRemaining(cdType)
+					local val = rem == nil and L("|cff888888未记录|r")
+						or (rem <= 0 and L("|cff34eb7a已就绪|r") or FormatRemaining(rem))
+					tt:AddDoubleLine(CD_META[cdType].label, val, 0.9, 0.9, 0.9, 1, 1, 1)
+					shown = shown + 1
+				end
+			end
+			if shown == 0 then
+				tt:AddLine(L("当前角色：无相关专业技能"), 0.65, 0.68, 0.75)
+			end
+			tt:AddLine(" ")
+			tt:AddLine(L("左键打开状态面板 · /tcd help 查看命令"), 0.65, 0.72, 0.82)
+		end,
+	})
+end
+
+-- ===================== 事件注册与主循环 =====================
+local eventFrame = CreateFrame("Frame")
+eventFrame:RegisterEvent("ADDON_LOADED")
+eventFrame:RegisterEvent("PLAYER_LOGIN")
+eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
+eventFrame:RegisterEvent("CHAT_MSG_SYSTEM")
+eventFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+eventFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+eventFrame:RegisterEvent("SPELL_UPDATE_COOLDOWN")
+eventFrame:RegisterEvent("SKILL_LINES_CHANGED")
+eventFrame:RegisterEvent("SPELLS_CHANGED")
+eventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
+eventFrame:RegisterEvent("PLAYER_TALENT_UPDATE")
+
+local loginPrepAnnounced = false
+local function AnnounceLoginPrep()
+	if loginPrepAnnounced or not ns.PrepAdvisor then return end
+	loginPrepAnnounced = true
+	local ok, res = pcall(ns.PrepAdvisor.Evaluate)
+	if ok and res and res.missingSummary and #res.missingSummary > 0 then
+		local preview = {}
+		for i = 1, math.min(5, #res.missingSummary) do
+			table.insert(preview, res.missingSummary[i])
+		end
+		local tail = (#res.missingSummary > 5) and (L(" 等") .. #res.missingSummary .. L("项")) or ""
+		print(string.format(L("|cff34eb7a[出门备品]|r %s(Lv.%d) 缺少：%s%s（输入 /tcd prep 查看性价比Top3）"),
+			res.classLabel, res.level, table.concat(preview, L("、")), tail))
+	end
+end
+
+local initialized = false
+local function Init()
+	if initialized then return end
+	initialized = true
+	pcall(DeduplicateDB)
+	pcall(UpdatePlayerSkills)
+	pcall(CreateStatusFrame)
+	pcall(CreateAlertPopup)
+	pcall(SetupBroker)
+	pcall(CleanInvalidData)
+	pcall(SyncAllFromGame)
+	pcall(CheckReminders)
+	if C_Timer and C_Timer.After then
+		C_Timer.After(3, AnnounceLoginPrep)
+	end
+end
+
+eventFrame:SetScript("OnEvent", function(self, event, ...)
+	if event == "ADDON_LOADED" then
+		local name = ...
+		if name == ADDON_NAME then
+			TransmuteCDDB = TransmuteCDDB or {}
+			if IsLoggedIn and IsLoggedIn() then
+				Init()
+			end
+		end
+	elseif event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
+		Init()
+		-- 每次进入世界后再次检测专业与合并重复角色记录
+		pcall(DeduplicateDB)
+		pcall(UpdatePlayerSkills)
+		pcall(SyncAllFromGame)
+		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+			UpdateStatusFrame()
+		end
+	elseif event == "SKILL_LINES_CHANGED" or event == "SPELLS_CHANGED" then
+		pcall(UpdatePlayerSkills)
+		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+			UpdateStatusFrame()
+		end
+	elseif event == "BAG_UPDATE_DELAYED" or event == "PLAYER_TALENT_UPDATE" then
+		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() and TransmuteCDStatusFrame.activeTab == "prep" then
+			UpdateStatusFrame()
+		end
+	elseif event == "CHAT_MSG_SYSTEM" then
+		OnChatMessage(self, event, ...)
+	elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
+		OnCombatLogEvent()
+	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+		local unit, _, spellID = ...
+		if unit == "player" and SPELL_TO_TYPE[spellID] then
+			RecordCD(SPELL_TO_TYPE[spellID])
+		end
+	elseif event == "SPELL_UPDATE_COOLDOWN" then
+		SyncAllFromGame()
+	end
+
+	if not self._timerSet then
+		self._timerSet = true
+		self._syncTimer = 0
+		self:SetScript("OnUpdate", function(_, elapsed)
+			self.timer = (self.timer or 0) + elapsed
+			if self.timer >= 1 then
+				self.timer = 0
+				CheckReminders()
+				if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+					UpdateStatusFrame()
+				end
+				if TransmuteCDAlertPopup and TransmuteCDAlertPopup:IsShown() then
+					UpdateAlertPopup()
+				end
+			end
+			self._syncTimer = self._syncTimer + elapsed
+			if self._syncTimer >= 30 then
+				self._syncTimer = 0
+				SyncAllFromGame()
+			end
+		end)
+	end
+end)
+
+-- 兜底延迟初始化
+local bootFrame = CreateFrame("Frame")
+bootFrame.elapsed = 0
+bootFrame:SetScript("OnUpdate", function(self, dt)
+	if initialized then
+		self:SetScript("OnUpdate", nil)
+		return
+	end
+	self.elapsed = self.elapsed + dt
+	if self.elapsed >= 1 then
+		Init()
+		self:SetScript("OnUpdate", nil)
+	end
+end)
