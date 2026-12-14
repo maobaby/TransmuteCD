@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
 local L = ns.L or function(s) return s end
 
-local ADDON_VERSION = "2.4.0" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+local ADDON_VERSION = "2.5.0" -- 与 TransmuteCD.toc 的 ## Version 保持一致
 ns.version = ADDON_VERSION
 
 -- ===================== 诊断日志 =====================
@@ -142,23 +142,151 @@ local function GetRealmSafe()
 	return nil
 end
 
-local function GetCharKey()
-	local name = UnitName("player")
-	if not name or name == "" or name == "Unknown" then
-		return nil
-	end
-	local realm = GetRealmSafe()
-	if realm then
-		return realm .. " - " .. name
-	end
-	-- 若刚加载时尚未拿到服务器名，优先复用存档中该角色已有的规范 key
-	if TransmuteCDDB then
-		for k, v in pairs(TransmuteCDDB) do
-			if IsCharEntry(k, v) and ExtractCharName(k) == name and IsValidRealm(ExtractRealmName(k)) then
-				return k
+-- 当前服务器名：接口暂时取不到时，用存档里出现最多的服务器名兜底（本服只有一个服，足够稳）
+local function GuessOurRealm()
+	local counts, best, bestN = {}, nil, 0
+	for k, v in pairs(TransmuteCDDB or {}) do
+		if IsCharEntry(k, v) then
+			local rr = ExtractRealmName(k)
+			if IsValidRealm(rr) then
+				counts[rr] = (counts[rr] or 0) + 1
+				if counts[rr] > bestN then best, bestN = rr, counts[rr] end
 			end
 		end
 	end
+	return best
+end
+
+local function GetOurRealm()
+	return GetRealmSafe() or GuessOurRealm()
+end
+
+-- 角色显示名：调用 ResolveDisplayName（在 GetCharKey 之后实现），保证任何地方都输出完整角色名
+local ResolveDisplayName
+local function CharDisplayName(charKey)
+	if ResolveDisplayName then return ResolveDisplayName(charKey) end
+	local name = ExtractCharName(charKey)
+	if name == "" then name = tostring(charKey or "") end
+	local realm = ExtractRealmName(charKey)
+	local curRealm = GetRealmSafe()
+	if IsValidRealm(realm) and IsValidRealm(curRealm) and realm ~= curRealm then
+		return name .. "·" .. realm
+	end
+	return name
+end
+
+-- 本服角色名是「名 + 姓」两段（各 6 字节）：UnitName 只给前半段，
+-- GetUnitName("player", true) 才是完整名。登录瞬间姓可能还没下发，此时会短暂返回前半段。
+local function GetPlayerFullName()
+	local short = UnitName("player")
+	if not short or short == "" or short == "Unknown" then return nil end
+	local full = (GetUnitName and GetUnitName("player", true)) or short
+	if type(full) ~= "string" or full == "" then full = short end
+	-- 少数客户端该接口会带「-服务器」，去掉，服务器统一由 charKey 拼
+	local realm = GetRealmSafe()
+	if realm then
+		local suffix = "-" .. realm
+		if #full > #suffix and full:sub(-#suffix) == suffix then
+			full = full:sub(1, #full - #suffix)
+		end
+	end
+	return full
+end
+
+-- 键里没写服务器名的一律按当前服务器算，避免「碇真嗣 初號机」和「服务器 - 碇真嗣」被当成两个服
+local function RealmKeyOf(charKey)
+	local r = ExtractRealmName(charKey)
+	if IsValidRealm(r) then return r end
+	return GetOurRealm() or ""
+end
+
+-- 两个键是否指向同一个角色（兼容只有名字前半段的旧键）
+local function IsSameChar(keyA, keyB)
+	if not keyA or not keyB then return false end
+	if keyA == keyB then return true end
+	if RealmKeyOf(keyA) ~= RealmKeyOf(keyB) then return false end
+	local a, b = ExtractCharName(keyA), ExtractCharName(keyB)
+	if a == "" or b == "" then return false end
+	if a == b then return true end
+	local aHas, bHas = a:find(" ", 1, true) ~= nil, b:find(" ", 1, true) ~= nil
+	if aHas and not bHas then
+		return (a:match("^(.-)%s") or "") == b
+	elseif bHas and not aHas then
+		return (b:match("^(.-)%s") or "") == a
+	end
+	return false
+end
+
+-- 把旧键的数据并进规范键，逐项保留较新的时间戳（登录初期只有前半段名字 / 老版本存下的键）
+local function MergeCharKeyInto(oldKey, newKey)
+	if not TransmuteCDDB or oldKey == newKey then return false end
+	if type(oldKey) ~= "string" or type(newKey) ~= "string" then return false end
+	local src = TransmuteCDDB[oldKey]
+	if type(src) ~= "table" then return false end
+	local dst = TransmuteCDDB[newKey]
+	if type(dst) ~= "table" then
+		dst = {}
+		TransmuteCDDB[newKey] = dst
+	end
+	for _, cdType in ipairs(CD_ORDER) do
+		local ts = src[cdType]
+		if type(ts) == "number" and (not dst[cdType] or ts > dst[cdType]) then
+			dst[cdType] = ts
+		end
+	end
+	TransmuteCDDB[oldKey] = nil
+	return true
+end
+
+-- 按名字找回存档里已有的规范键：完全同名，或「只有名字前半段」时唯一对应的完整名键。
+-- 登录初期姓还没下发，靠它直接复用上次存下的完整名键，不会再生成短名记录。
+local function FindFullCharKey(name, realm)
+	if not TransmuteCDDB or type(name) ~= "string" or name == "" then return nil end
+	local wantRealm = realm or GetOurRealm() or ""
+	local exact, prefix, prefixCount = nil, nil, 0
+	local hasSpace = name:find(" ", 1, true) ~= nil
+	for k, v in pairs(TransmuteCDDB) do
+		if IsCharEntry(k, v) and RealmKeyOf(k) == wantRealm then
+			local cname = ExtractCharName(k)
+			if cname == name then
+				exact = exact or k
+			elseif not hasSpace and cname:sub(1, #name + 1) == name .. " " then
+				prefixCount = prefixCount + 1
+				prefix = k
+			end
+		end
+	end
+	-- 只有前半段名字时，唯一对应的完整名键优先（登录初期姓还没下发就走这条）
+	if not hasSpace and prefixCount == 1 then return prefix end
+	if exact then return exact end
+	return nil
+end
+
+local function GetCharKey()
+	local name = GetPlayerFullName()
+	if not name then return nil end
+	local realm = GetOurRealm()
+	if realm then
+		local key = realm .. " - " .. name
+		if TransmuteCDDB then
+			-- 登录初期只有名字前半段时，直接复用存档里已有的完整名键
+			local fullKey = FindFullCharKey(name, realm)
+			if fullKey and fullKey ~= key then
+				MergeCharKeyInto(key, fullKey)
+				return fullKey
+			end
+			MergeCharKeyInto(name, key)                    -- 更早期「没服务器名」的键
+			local first = name:match("^(.-)%s")            -- 6+6 服的第一段（名）
+			if first and first ~= "" and first ~= name then
+				MergeCharKeyInto(realm .. " - " .. first, key)
+				MergeCharKeyInto(first, key)
+			end
+		end
+		return key
+	end
+	-- 若刚加载时尚未拿到服务器名，优先复用存档中该角色已有的规范 key
+	local found = FindFullCharKey(name, nil)
+	if found then return found end
 	return name
 end
 
@@ -168,6 +296,33 @@ local function GetDB()
 	if not key then return {} end
 	TransmuteCDDB[key] = TransmuteCDDB[key] or {}
 	return TransmuteCDDB[key]
+end
+
+-- 显示用角色名：所有界面、弹窗、聊天提示统一走这里，永远给完整角色名
+-- （当前角色实时取；其它角色优先用存档里已有的完整名键）
+ResolveDisplayName = function(charKey)
+	if not charKey then return "" end
+	local name = ExtractCharName(charKey)
+	if name == "" then name = tostring(charKey) end
+	local curKey = GetCharKey()
+	if curKey and IsSameChar(charKey, curKey) then
+		local full = GetPlayerFullName()
+		if full and #full > #name then name = full end
+		-- 姓还没下发时，就用存档里已有的完整名键补全，保证界面从一开始就是全名
+		local fk = FindFullCharKey(name, ExtractRealmName(charKey))
+		if fk then
+			local fn = ExtractCharName(fk)
+			if #fn > #name then name = fn end
+		end
+	else
+		local fullKey = FindFullCharKey(name, ExtractRealmName(charKey))
+		if fullKey then name = ExtractCharName(fullKey) end
+	end
+	local realm, ourRealm = ExtractRealmName(charKey), GetOurRealm()
+	if IsValidRealm(realm) and IsValidRealm(ourRealm) and realm ~= ourRealm then
+		return name .. "·" .. realm
+	end
+	return name
 end
 
 local function GetSettings()
@@ -577,55 +732,93 @@ local function SyncAllFromGame()
 	end
 end
 
--- 自动合并因服务器名延迟加载产生的重复角色记录（保留每项最新的CD时间戳）
+-- 自动合并重复角色记录：同名（含只有前半段的旧键）合成一条，逐项保留最新的 CD 时间戳，
+-- 旧键直接删掉，所以多角色面板只显示真正的另一个号。
 local function DeduplicateDB()
 	if not TransmuteCDDB then return 0 end
-	local groups = {}
-	local currentRealm = GetRealmSafe()
+	local currentRealm = GetOurRealm()
+	local mergedCount = 0
 
+	-- 0) 丢掉空壳记录（只剩表头、没有任何计时）
+	for k, v in pairs(TransmuteCDDB) do
+		if IsCharEntry(k, v) and next(v) == nil then
+			TransmuteCDDB[k] = nil
+		end
+	end
+
+	-- 1) 同名同服合成一条（键里漏了服务器名的按当前服务器算）
+	local byName = {}
 	for k, v in pairs(TransmuteCDDB) do
 		if IsCharEntry(k, v) then
 			local cname = ExtractCharName(k)
 			if cname == "" or cname == "Unknown" then
 				TransmuteCDDB[k] = nil
 			else
-				groups[cname] = groups[cname] or { keys = {} }
-				table.insert(groups[cname].keys, k)
+				local id = RealmKeyOf(k) .. "\0" .. cname
+				byName[id] = byName[id] or {}
+				table.insert(byName[id], k)
 			end
 		end
 	end
-
-	local mergedCount = 0
-	for cname, g in pairs(groups) do
-		local bestKey = nil
-		for _, k in ipairs(g.keys) do
-			if IsValidRealm(ExtractRealmName(k)) then
-				bestKey = k
-				break
-			end
-		end
-		if not bestKey then
-			bestKey = currentRealm and (currentRealm .. " - " .. cname) or cname
-		end
-
-		if #g.keys > 1 or g.keys[1] ~= bestKey then
-			local merged = TransmuteCDDB[bestKey] or {}
-			for _, k in ipairs(g.keys) do
-				local src = TransmuteCDDB[k]
-				if src and k ~= bestKey then
-					for _, cdType in ipairs(CD_ORDER) do
-						local ts = src[cdType]
-						if ts and (not merged[cdType] or ts > merged[cdType]) then
-							merged[cdType] = ts
-						end
-					end
-					TransmuteCDDB[k] = nil
+	for _, list in pairs(byName) do
+		if #list > 1 then
+			table.sort(list, function(x, y)
+				local xr, yr = IsValidRealm(ExtractRealmName(x)), IsValidRealm(ExtractRealmName(y))
+				if xr ~= yr then return xr end
+				return #x > #y
+			end)
+			local target = list[1]
+			for i = 2, #list do
+				if MergeCharKeyInto(list[i], target) then
 					mergedCount = mergedCount + 1
 				end
 			end
-			TransmuteCDDB[bestKey] = merged
 		end
 	end
+
+	-- 2) 6+6 服：旧版只存了名字第一段。若它只对应唯一一个「第一段 + 空格 + 姓」的完整键就并过去；
+	--    同前缀有多个完整名时保持原样，宁可多一条也不把两个号并错。
+	local fullByShort = {}
+	for k, v in pairs(TransmuteCDDB) do
+		if IsCharEntry(k, v) then
+			local cname = ExtractCharName(k)
+			local first = cname:find(" ", 1, true) and cname:match("^(.-)%s")
+			if first and first ~= "" then
+				local id = RealmKeyOf(k) .. "\0" .. first
+				fullByShort[id] = fullByShort[id] or {}
+				table.insert(fullByShort[id], k)
+			end
+		end
+	end
+	local shortKeys = {}
+	for k, v in pairs(TransmuteCDDB) do
+		if IsCharEntry(k, v) and not ExtractCharName(k):find(" ", 1, true) then
+			table.insert(shortKeys, k)
+		end
+	end
+	for _, k in ipairs(shortKeys) do
+		local list = fullByShort[RealmKeyOf(k) .. "\0" .. ExtractCharName(k)]
+		if list and #list == 1 and list[1] ~= k and MergeCharKeyInto(k, list[1]) then
+			mergedCount = mergedCount + 1
+		end
+	end
+
+	-- 3) 规范键统一带上服务器前缀（老版本偶尔存成没有服务器名的「碇真嗣 初號机」）
+	if IsValidRealm(currentRealm) then
+		for k, v in pairs(TransmuteCDDB) do
+			if IsCharEntry(k, v) and not IsValidRealm(ExtractRealmName(k)) then
+				local newKey = currentRealm .. " - " .. ExtractCharName(k)
+				if not TransmuteCDDB[newKey] then
+					TransmuteCDDB[newKey] = v
+					TransmuteCDDB[k] = nil
+					mergedCount = mergedCount + 1
+				elseif MergeCharKeyInto(k, newKey) then
+					mergedCount = mergedCount + 1
+				end
+			end
+		end
+	end
+
 	return mergedCount
 end
 
@@ -1031,7 +1224,7 @@ UpdateAlertPopup = function()
 	end
 
 	local isReady = (remaining <= 0)
-	local isCurrent = (primary.charKey == GetCharKey())
+	local isCurrent = IsSameChar(primary.charKey, GetCharKey())
 
 	p.icon:SetTexture(GetCDIcon(primary.cdType))
 
@@ -1049,7 +1242,7 @@ UpdateAlertPopup = function()
 		p.countdown:SetText(string.format(L("距离就绪仅剩：|cffffd154%s|r"), FormatRemaining(remaining)))
 	end
 
-	local cleanWho = primary.charKey:gsub("^%s*%-%s*", "")
+	local cleanWho = CharDisplayName(primary.charKey)
 	local whoText = isCurrent and "" or ("|cff66d9ff[" .. cleanWho .. "]|r ")
 	p.itemTitle:SetText(whoText .. "|cffffffff" .. meta.label .. "|r")
 
@@ -1058,8 +1251,8 @@ UpdateAlertPopup = function()
 		for i = 2, math.min(#activeAlerts, 4) do
 			local a = activeAlerts[i]
 			local m = CD_META[a.cdType]
-			local cleanA = a.charKey:gsub("^%s*%-%s*", "")
-			local prefix = (a.charKey == GetCharKey()) and "" or (cleanA .. "·")
+			local cleanA = CharDisplayName(a.charKey)
+			local prefix = IsSameChar(a.charKey, GetCharKey()) and "" or (cleanA .. "·")
 			table.insert(others, prefix .. m.short)
 		end
 		p.extraInfo:SetText(L("另有 ") .. (#activeAlerts - 1) .. L(" 项待处理：") .. table.concat(others, L("、")))
@@ -1123,9 +1316,9 @@ local function CheckReminders()
 				if startTime then
 					local meta = CD_META[cdType]
 					local remaining = (startTime + CD[cdType]) - time()
-					local isCurrent = (charKey == GetCharKey())
+					local isCurrent = IsSameChar(charKey, GetCharKey())
 					local warnKey = charKey .. "|" .. cdType
-					local who = isCurrent and "" or ("[" .. charKey .. "] ")
+					local who = isCurrent and "" or ("[" .. CharDisplayName(charKey) .. "] ")
 
 					if remaining <= 0 and not warnedReady[warnKey] then
 						-- CD 已完全就绪
@@ -1150,6 +1343,29 @@ local function CheckReminders()
 			end
 		end
 	end
+end
+
+-- ===================== 猎人弹药报警（少于 1000 发） =====================
+local AMMO_WARN_BELOW = 1000 -- 猎人弹药低于该数量即报警
+local ammoWarned = false
+local ammoCheckedAt = 0
+
+local function CheckAmmoAlert()
+	if not (ns.PrepAdvisor and ns.PrepAdvisor.CountAmmo) then return end
+	local now = time()
+	if now - ammoCheckedAt < 5 then return end -- 背包频繁变动时最多 5 秒扫一次
+	ammoCheckedAt = now
+	local ok, cnt = pcall(ns.PrepAdvisor.CountAmmo)
+	if not ok or type(cnt) ~= "number" then return end
+	if cnt >= AMMO_WARN_BELOW then
+		ammoWarned = false -- 补满后重新武装，下次再低于阈值会再提醒
+		return
+	end
+	if ammoWarned then return end
+	ammoWarned = true
+	ShowCenterMessage(string.format(L("弹药不足 %d 发，记得补！"), AMMO_WARN_BELOW), 1.0, 0.72, 0.22)
+	PlayAlertSound("warning")
+	print(string.format(L("|cffffaa2b[出门备品]|r 弹药仅剩 %d 发（低于 %d 发），打本前记得补！"), cnt, AMMO_WARN_BELOW))
 end
 
 -- ===================== UI：精美暗金主面板 =====================
@@ -1954,7 +2170,7 @@ UpdateStatusFrame = function()
 
 	local settings = GetSettings()
 	local curKey = GetCharKey() or ""
-	local displayChar = ExtractCharName(curKey)
+	local displayChar = CharDisplayName(curKey)
 	f.charName:SetText(displayChar ~= "" and displayChar or curKey)
 
 	-- 更新顶栏音效按钮状态与底色
@@ -1986,7 +2202,7 @@ UpdateStatusFrame = function()
 	local altList = {}
 	local altReadyCount = 0
 	for charKey, data in pairs(TransmuteCDDB or {}) do
-		if IsCharEntry(charKey, data) and charKey ~= GetCharKey() then
+		if IsCharEntry(charKey, data) and not IsSameChar(charKey, curKey) then
 			local hasAny = false
 			for _, cdType in ipairs(CD_ORDER) do
 				if data[cdType] then
@@ -2126,8 +2342,22 @@ UpdateStatusFrame = function()
 						table.insert(parts, CD_META[cdType].short .. ":" .. FormatCompact(rem))
 					end
 				end
-				local shortName = item.charKey:match("%-%s*(.+)$") or item.charKey
-				row:SetText(string.format("|cffcfd6e6%s|r  |cff8c96a8%s|r", shortName, table.concat(parts, "  ")))
+				-- 显示完整角色名（名字内含空格也不换行/不截断），跨服才补 ·服务器
+				local whoName = CharDisplayName(item.charKey)
+				if row.SetWordWrap then row:SetWordWrap(false) end
+				row:SetText(string.format("|cffcfd6e6%s|r  |cff8c96a8%s|r", whoName, table.concat(parts, "  ")))
+				-- 整行超宽时只缩字号，角色名永远完整可读
+				local avail = (f.altSection:GetWidth() or 0) - 8
+				local size = 11
+				SetFontSize(row, size, "")
+				while avail > 80 and row:GetStringWidth() > avail and size > 9 do
+					size = size - 0.5
+					SetFontSize(row, size, "")
+				end
+				if avail > 80 and row:GetStringWidth() > avail then
+					-- 名字优先：实在放不下就只显示名字，把冷却摘要让出去，绝不裁角色名
+					row:SetText(string.format("|cffcfd6e6%s|r", whoName))
+				end
 				row:Show()
 			end
 		end
@@ -2218,9 +2448,9 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 				end
 				if hasEntry then
 					hasAny = true
-					local isCurrent = (charKey == GetCharKey())
+					local isCurrent = IsSameChar(charKey, GetCharKey())
 					local prefix = isCurrent and "|cff34eb7a►|r " or "  "
-					print(prefix .. charKey .. (isCurrent and L(" (当前)") or ""))
+					print(prefix .. CharDisplayName(charKey) .. (isCurrent and L(" (当前)") or ""))
 					for _, cdType in ipairs(CD_ORDER) do
 						local st = data[cdType]
 						if st then
@@ -2369,6 +2599,7 @@ local function Init()
 	pcall(CleanInvalidData)
 	pcall(SyncAllFromGame)
 	pcall(CheckReminders)
+	pcall(CheckAmmoAlert)
 	if C_Timer and C_Timer.After then
 		C_Timer.After(3, AnnounceLoginPrep)
 	end
@@ -2398,6 +2629,7 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 			UpdateStatusFrame()
 		end
 	elseif event == "BAG_UPDATE_DELAYED" or event == "PLAYER_TALENT_UPDATE" then
+		pcall(CheckAmmoAlert)
 		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() and TransmuteCDStatusFrame.activeTab == "prep" then
 			UpdateStatusFrame()
 		end

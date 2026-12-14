@@ -506,6 +506,11 @@ local function ScanBagNames()
 			elseif getItemLink then
 				link = getItemLink(bag, slot)
 				count = 1
+				-- 老客户端没有 C_Container 时，用 GetContainerItemInfo 取真实堆叠数量，避免整叠只算 1 个
+				if GetContainerItemInfo then
+					local _, stackCount = GetContainerItemInfo(bag, slot)
+					if type(stackCount) == "number" and stackCount > 0 then count = stackCount end
+				end
 			end
 			if link then
 				local itemName = link:match("%[(.-)%]")
@@ -529,6 +534,14 @@ local function CountByKeywords(bagNames, keywords)
 		end
 	end
 	return total
+end
+
+-- 轻量弹药计数：只扫背包，不走整套备品/拍卖行计算，供主文件做「少于1000发」实时报警
+function Prep.CountAmmo()
+	local profile = GetClassProfile()
+	if not profile or not profile.isHunter then return nil end
+	local bagNames = ScanBagNames()
+	return CountByKeywords(bagNames, { L("箭"), L("子弹"), L("弹丸"), L("铅弹") })
 end
 
 -- ===================== 无限服当前等级最实用消耗品库（严格按职业职责筛选，无冲突） =====================
@@ -995,10 +1008,10 @@ function Prep.Evaluate()
 		if not ok then table.insert(missingSummary, L("毒药")) end
 	end
 
-	-- 猎人弹药（全等级，不足1组200发提醒）
+	-- 猎人弹药（全等级，少于 1000 发提醒）
 	if profile.isHunter then
 		local cnt = CountByKeywords(bagNames, { L("箭"), L("子弹"), L("弹丸"), L("铅弹") })
-		local stack = 200
+		local stack = 1000
 		local ok = cnt >= stack
 		table.insert(essentials, {
 			label      = L("弹药"),
