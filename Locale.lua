@@ -230,6 +230,8 @@ local EN = {
 	["开门"] = "Portal",
 	["弹丸"] = "Shot",
 	["弹药"] = "Ammo",
+	["  事件注册失败: "] = "  Events that failed to register: ",
+	["无"] = "none",
 	["弹药不足 %d 发，记得补！"] = "Low ammo: restock below %d!",
 	["弹药仅剩 %d 发（低于 %d 发），打本前记得补！"] = "Only %d ammo left (below %d) - restock before you raid!",
 	["强效奥法药剂"] = "Greater Arcane Elixir",
@@ -658,3 +660,29 @@ local RAID_EN = {
 	["+25 敏 · 1h"] = "+25 Agi · 1h",
 }
 for k, v in pairs(RAID_EN) do EN[k] = v end
+
+-- ===================== 小地图按钮 / 插件收纳 / 设置面板（v2.6.0） =====================
+local UI_EN = {
+	["|cffffd154[转化CD]|r 面板已隐藏：点小地图按钮、ESC → 插件 → TransmuteCD，或输入 /tcd 都能重新打开。"] = "|cffffd154[TransmuteCD]|r Panel hidden: click the minimap button, go to ESC > AddOns > TransmuteCD, or type /tcd to reopen it.",
+	["左键：显示/隐藏主面板"] = "Left-click: show/hide the main panel",
+	["右键：打开设置 · 按住左键拖动可调整位置"] = "Right-click: options · drag with left mouse to move",
+	["左键：显示/隐藏主面板 · 右键：设置"] = "Left-click: show/hide the main panel · Right-click: options",
+	["显示主面板"] = "Show main panel",
+	["隐藏主面板"] = "Hide main panel",
+	["显示 / 隐藏主面板"] = "Show / hide the main panel",
+	["TransmuteCD · 健忘助手"] = "TransmuteCD · Cooldown Keeper",
+	["冷却监控 · 出门备品 · 团本必备"] = "Cooldown tracker · Travel prep · Raid kit",
+	["显示小地图按钮（可拖动）"] = "Show minimap button (draggable)",
+	["报警音效（冷却前 2 分钟 + 就绪）"] = "Alert sounds (2 min warning + ready)",
+	["立即读取游戏内CD"] = "Read in-game CDs now",
+	["重新从游戏 API 读取当前角色正在冷却中的转化 / 研究"] = "Re-read active transmute / research cooldowns from the game API",
+	["|cffffd154[转化CD]|r 已从游戏同步 %d 项正在冷却的技能。"] = "|cffffd154[TransmuteCD]|r Synced %d active cooldown(s) from the game.",
+	["|cffffd154[转化CD]|r 游戏内没有检测到正在冷却的转化 / 研究（若刚使用过，请等冷却数据刷新后再点一次）。"] = "|cffffd154[TransmuteCD]|r No active transmute / research cooldown found in game (if you just used one, wait for cooldown data to refresh and try again).",
+	["测试预警弹窗"] = "Test warning",
+	["立即预览 2 分钟预警弹窗并试听音效"] = "Preview the 2-minute warning popup and play the alert sound",
+	["面板隐藏后，可随时用以下方式重新打开：\n· 点击小地图旁的插件图标（可在上面关闭显示）\n· ESC → 插件 → TransmuteCD → 点「显示主面板」\n· 点击小地图「插件收纳」里的 TransmuteCD 图标\n· 输入 /tcd 或 /tcd options"] = "After hiding the panel, reopen it any time via:\n- The addon icon next to the minimap (can be disabled above)\n- ESC > AddOns > TransmuteCD > Show main panel\n- The TransmuteCD icon in the minimap addon compartment\n- Typing /tcd or /tcd options",
+	["版本 %s · /tcd help 查看全部命令"] = "Version %s · /tcd help for all commands",
+	["  /tcd options   打开设置（ESC → 插件 → TransmuteCD）"] = "  /tcd options   open settings (ESC > AddOns > TransmuteCD)",
+	["  专业列表: "] = "  Professions: ",
+}
+for k, v in pairs(UI_EN) do EN[k] = v end

@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
 local L = ns.L or function(s) return s end
 
-local ADDON_VERSION = "2.5.0" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+local ADDON_VERSION = "2.6.0" -- 与 TransmuteCD.toc 的 ## Version 保持一致
 ns.version = ADDON_VERSION
 
 -- ===================== 诊断日志 =====================
@@ -31,6 +31,9 @@ local CD_META = {
 		tag          = "47h",
 		desc         = L("炼金转化 · 47小时冷却"),
 		spellID      = 17187,
+		-- 炼金转化系法术共用冷却：本服还有军团石 1317279、点气成火等 17559~17566、25146
+		-- 已有CD读取时要逐个查、取最长剩余，否则学了别的转化配方时读不到
+		spellIDs     = { 17187, 1317279, 17559, 17560, 17561, 17562, 17563, 17564, 17565, 17566, 25146 },
 		profID       = 171, -- 炼金术
 		profNames    = { L("炼金"), "Alchemy" },
 		defaultCD    = 47 * 3600,
@@ -82,10 +85,11 @@ local TYPE_TO_SPELL = {}
 for _, cdType in ipairs(CD_ORDER) do
 	local m = CD_META[cdType]
 	CD[cdType] = m.defaultCD
-	SPELL_TO_TYPE[m.spellID] = cdType
+	for _, spellID in ipairs(m.spellIDs or { m.spellID }) do
+		SPELL_TO_TYPE[spellID] = cdType
+	end
 	TYPE_TO_SPELL[cdType] = m.spellID
 end
-
 local SALT_ITEM_ID = 15846
 
 -- 聊天记录兜底识别（表键不参与 L() 本地化，故英文客户端额外登记英文名）
@@ -334,6 +338,7 @@ local function GetSettings()
 	end
 	if s.soundEnabled == nil then s.soundEnabled = true end
 	if s.showAlts == nil then s.showAlts = false end
+	if s.minimapButton == nil then s.minimapButton = true end
 	return s
 end
 
@@ -351,6 +356,8 @@ local UpdateStatusFrame
 local ShowAlertPopup
 local UpdateAlertPopup
 local DismissAlertFor
+local RefreshOptionsPanel
+local OpenOptionsPanel
 
 -- ===================== 图标获取 =====================
 local function GetCDIcon(cdType)
@@ -380,57 +387,194 @@ local function GetCDIcon(cdType)
 end
 
 -- ===================== 读取游戏真实CD =====================
-local function GameTimeToEpoch(gameTime)
-	if gameTime and gameTime > 0 and GetTime then
-		return time() - GetTime() + gameTime
+local CLOCK_WRAP_SECONDS = 4294967.296 -- GetTime 时钟 2^32 毫秒回绕周期（约 49.7 天）
+local TEN_DAYS = 10 * 24 * 3600
+
+-- 个别客户端（TWW 起）冷却数据在战斗等场景会是「secret value」：
+-- 直接比较/算术会抛错，这里统一转成普通数字，读不到就返回 nil 交由其他来源。
+local function IsSecretValue(v)
+	if v == nil then return false end
+	if issecretvalue then
+		local ok, s = pcall(issecretvalue, v)
+		if ok and s == true then return true end
 	end
-	return nil
+	if canaccessvalue then
+		local ok, a = pcall(canaccessvalue, v)
+		if ok and a == false then return true end
+	end
+	return false
+end
+
+local function SafeNum(v)
+	if type(v) ~= "number" then return nil end
+	if IsSecretValue(v) then return nil end
+	return v
+end
+
+local function GetSpellCandidates(cdType)
+	local meta = CD_META[cdType]
+	if meta and meta.spellIDs then return meta.spellIDs end
+	local id = meta and meta.spellID or TYPE_TO_SPELL[cdType]
+	if id then return { id } end
+	return {}
 end
 
 local function NormalizeStart(start)
-	if not start or start <= 0 then return nil end
+	local s = SafeNum(start)
+	if not s or s == 0 then return nil end
 	local gt = GetTime and GetTime() or 0
 	local tm = time and time() or 0
-	local TEN_DAYS = 10 * 24 * 3600
 
-	if math.abs(start - gt) <= TEN_DAYS then
-		return tm - gt + start
-	elseif math.abs(start - tm) <= TEN_DAYS then
-		return start
+	-- 关键：角色在客户端启动前就已经在CD中（例如重启/隔天登录），
+	-- GetTime 原点比冷却开始时间晚，客户端会以 2^32ms 回绕把 start 丢到未来。
+	-- 旧代码把它当异常丢弃 ->「已经有CD的角色读不到冷却」。先减一圈再算。
+	if s > gt and (s - gt) > 60 then
+		local unwrapped = s - CLOCK_WRAP_SECONDS
+		if math.abs(unwrapped - gt) <= TEN_DAYS then
+			return tm - gt + unwrapped
+		end
+	end
+	if math.abs(s - gt) <= TEN_DAYS then
+		return tm - gt + s
+	elseif math.abs(s - tm) <= TEN_DAYS then
+		return s
 	end
 	return nil
 end
 
-local function QuerySpellCooldown(spellID)
-	if C_Spell and C_Spell.GetSpellCooldown then
-		local ok, info = pcall(C_Spell.GetSpellCooldown, spellID)
-		if ok and info and info.startTime and info.duration and info.duration > 0 then
-			return info.startTime, info.duration
+-- 直接算剩余时间（不要求 start > 0：回绕解开后 start 可能是负数）
+local function ComputeRemaining(start, duration)
+	local s, du = SafeNum(start), SafeNum(duration)
+	if not s or not du or du <= 0 then return nil end
+	local gt = GetTime and GetTime() or 0
+	local tm = time and time() or 0
+
+	if s > gt and (s - gt) > 60 then
+		local unwrapped = s - CLOCK_WRAP_SECONDS
+		if math.abs(unwrapped - gt) <= TEN_DAYS then
+			return unwrapped + du - gt
 		end
 	end
+	if math.abs(s - gt) <= TEN_DAYS then
+		return s + du - gt
+	end
+	if math.abs(s - tm) <= TEN_DAYS then
+		return s + du - tm
+	end
+	if GetServerTime then
+		local ok, v = pcall(GetServerTime)
+		local srvNow = ok and SafeNum(v) or nil
+		if srvNow and srvNow > 0 and math.abs(s - srvNow) <= 30 * 24 * 3600 then
+			return s + du - srvNow
+		end
+	end
+	return nil
+end
+
+-- 返回：start（GetTime 基准，可能为负/回绕）、duration、remainingHint（仅 duration API 能给）
+local function QuerySpellCooldown(spellID)
+	if not spellID then return nil, nil, nil end
+
+	-- 1) 新客户端 C_Spell.GetSpellCooldownDuration：直接给「剩余 / 总时长」
+	if C_Spell and type(C_Spell.GetSpellCooldownDuration) == "function" then
+		local ok, obj = pcall(C_Spell.GetSpellCooldownDuration, spellID, true)
+		if ok and obj ~= nil and not IsSecretValue(obj) then
+			local rem, tot
+			if type(obj) == "table" then
+				if type(obj.GetRemainingDuration) == "function" then
+					local okR, r = pcall(obj.GetRemainingDuration, obj)
+					rem = okR and SafeNum(r) or nil
+				end
+				if type(obj.GetTotalDuration) == "function" then
+					local okT, t = pcall(obj.GetTotalDuration, obj)
+					tot = okT and SafeNum(t) or nil
+				end
+			else
+				local n = SafeNum(obj)
+				if n and n > 0 then tot = n end
+			end
+			if rem and tot and rem > 0 and tot > 0 and rem <= tot + 60 then
+				return nil, tot, rem
+			end
+		end
+	end
+
+	-- 2) 新客户端 C_Spell.GetSpellCooldown：结构表
+	if C_Spell and type(C_Spell.GetSpellCooldown) == "function" then
+		local ok, info = pcall(C_Spell.GetSpellCooldown, spellID)
+		if ok and info ~= nil and not IsSecretValue(info) then
+			local onGCD, disabled = false, false
+			if not IsSecretValue(info.isOnGCD) and info.isOnGCD == true then onGCD = true end
+			if not IsSecretValue(info.isEnabled) and info.isEnabled == false then disabled = true end
+			local st, du = SafeNum(info.startTime), SafeNum(info.duration)
+			if not onGCD and not disabled and st and du and du > 0 then
+				return st, du, nil
+			end
+		end
+	end
+
+	-- 3) 旧接口 GetSpellCooldown
 	if GetSpellCooldown then
-		local ok, start, duration = pcall(GetSpellCooldown, spellID)
-		if ok and start and start > 0 and duration and duration > 0 then
-			return start, duration
+		local ok, start, duration, enabled = pcall(GetSpellCooldown, spellID)
+		if ok then
+			local st, du = SafeNum(start), SafeNum(duration)
+			local enOk = true
+			if enabled ~= nil then
+				if IsSecretValue(enabled) or enabled == 0 or enabled == false then enOk = false end
+			end
+			if enOk and st and du and du > 0 then
+				return st, du, nil
+			end
+		end
+	end
+	return nil, nil, nil
+end
+
+local function QueryItemCooldown(itemID)
+	if not itemID then return nil, nil end
+	local function accept(s, d, en)
+		local st, du = SafeNum(s), SafeNum(d)
+		if not st or not du or du <= 0 then return nil end
+		if en ~= nil then
+			if IsSecretValue(en) or en == 0 or en == false then return nil end
+		end
+		return st, du
+	end
+	-- 本服读物品冷却的顺序：C_Container -> C_Item -> 旧接口
+	if C_Container and type(C_Container.GetItemCooldown) == "function" then
+		local ok, s, d, en = pcall(C_Container.GetItemCooldown, itemID)
+		if ok then
+			local st, du = accept(s, d, en)
+			if st then return st, du end
+		end
+	end
+	if C_Item and type(C_Item.GetItemCooldown) == "function" then
+		local ok, s, d, en = pcall(C_Item.GetItemCooldown, itemID)
+		if ok then
+			local st, du = accept(s, d, en)
+			if st then return st, du end
+		end
+	end
+	if GetItemCooldown then
+		local ok, s, d, en = pcall(GetItemCooldown, itemID)
+		if ok then
+			local st, du = accept(s, d, en)
+			if st then return st, du end
 		end
 	end
 	return nil, nil
 end
 
-local function QueryItemCooldown(itemID)
-	if C_Item and C_Item.GetItemCooldown then
-		local ok, s, d = pcall(C_Item.GetItemCooldown, itemID)
-		if ok and s and s > 0 and d and d > 0 then
-			return s, d
-		end
+-- 部分专业配方冷却只通过 C_TradeSkillUI.GetRecipeCooldown 暴露（返回剩余秒数）
+local function QueryRecipeRemaining(spellID)
+	if not spellID then return nil end
+	local api = C_TradeSkillUI
+	if type(api) == "table" and type(api.GetRecipeCooldown) == "function" then
+		local ok, sec = pcall(api.GetRecipeCooldown, spellID)
+		local rem = ok and SafeNum(sec) or nil
+		if rem and rem > 0 then return rem end
 	end
-	if GetItemCooldown then
-		local ok, start, duration = pcall(GetItemCooldown, itemID)
-		if ok and start and start > 0 and duration and duration > 0 then
-			return start, duration
-		end
-	end
-	return nil, nil
+	return nil
 end
 
 -- ===================== 专业与技能检测 =====================
@@ -455,39 +599,64 @@ local function IsSpellLearned(spellID)
 	return false
 end
 
+local lastProfNames = {}
+
+local function GetBagItemCount(itemID)
+	if not itemID then return 0 end
+	if C_Item and C_Item.GetItemCount then
+		local ok, n = pcall(C_Item.GetItemCount, itemID, true, false, true)
+		if ok and type(n) == "number" then return n end
+	end
+	if GetItemCount then
+		local ok, n = pcall(GetItemCount, itemID, true, false, true)
+		if ok and type(n) == "number" then return n end
+	end
+	return 0
+end
+
 local function UpdatePlayerSkills()
 	local profIDs = {}
 	local profNames = {}
 	local apiAvailable = false
 
 	-- 方式1：正式服 / 无限服标准 API GetProfessions + GetProfessionInfo
+	-- 整个调用 pcall 包住：个别客户端接口存在但会抛错/返回 nil，
+	-- 不能让方式1 卡死后面方式2 的兜底（2.5.1 玩家反馈：已有CD读不出来）
 	if GetProfessions and GetProfessionInfo then
-		apiAvailable = true
-		local p1, p2, p3, p4, p5 = GetProfessions()
-		for _, idx in ipairs({ p1, p2, p3, p4, p5 }) do
-			if idx then
-				local ok, name, _, _, _, _, _, skillLine = pcall(GetProfessionInfo, idx)
-				if ok then
-					if skillLine then profIDs[skillLine] = true end
-					if type(name) == "string" and name ~= "" then
-						table.insert(profNames, name)
+		local okList, p1, p2, p3, p4, p5, p6 = pcall(GetProfessions)
+		if okList then
+			for _, idx in ipairs({ p1, p2, p3, p4, p5, p6 }) do
+				if idx then
+					local ok, name, _, _, _, _, _, skillLine = pcall(GetProfessionInfo, idx)
+					if ok then
+						if skillLine then
+							profIDs[skillLine] = true
+							apiAvailable = true
+						end
+						if type(name) == "string" and name ~= "" then
+							table.insert(profNames, name)
+							apiAvailable = true
+						end
 					end
 				end
 			end
 		end
 	end
 
-	-- 方式2：兜底旧版技能栏 API
-	if not apiAvailable and GetNumSkillLines and GetSkillLineInfo then
-		apiAvailable = true
-		local n = GetNumSkillLines() or 0
-		for i = 1, n do
-			local name, isHeader = GetSkillLineInfo(i)
-			if not isHeader and type(name) == "string" and name ~= "" then
-				table.insert(profNames, name)
+	-- 方式2：兜底旧版技能栏 API（不管方式1有没有结果都再扫一遍，两路结果合并）
+	if GetNumSkillLines and GetSkillLineInfo then
+		local okN, n = pcall(GetNumSkillLines)
+		if okN and type(n) == "number" and n > 0 then
+			for i = 1, n do
+				local ok, name, isHeader = pcall(GetSkillLineInfo, i)
+				if ok and not isHeader and type(name) == "string" and name ~= "" then
+					table.insert(profNames, name)
+					apiAvailable = true
+				end
 			end
 		end
 	end
+	lastProfNames = profNames
 
 	local function hasProf(meta)
 		if meta.profID and profIDs[meta.profID] then return true end
@@ -504,102 +673,102 @@ local function UpdatePlayerSkills()
 	local db = GetDB()
 	for _, cdType in ipairs(CD_ORDER) do
 		local meta = CD_META[cdType]
-		if meta.requireSpell then
+		if cdType == "salt" then
+			-- 筛盐器（15846）是工程制造的道具，任何职业拿到都能用，不按制皮专业卡
+			local s, d = QuerySpellCooldown(meta.spellID)
+			local onSpellCD = (s and d and d >= 600 and d <= 864000)
+			local is, idur = QueryItemCooldown(SALT_ITEM_ID)
+			local onItemCD = (is and idur and idur >= 600 and idur <= 864000)
+			playerLearned[cdType] = hasProf(meta) or onSpellCD or onItemCD
+				or GetBagItemCount(SALT_ITEM_ID) > 0 or db[cdType] ~= nil or IsSpellLearned(meta.spellID)
+		elseif meta.requireSpell then
 			-- 潜心研究：学会该传承法术，或正在冷却中，或已有有效施法记录
 			local s, d = QuerySpellCooldown(meta.spellID)
 			local onRealCD = (s and d and d >= 600 and d <= 864000)
 			playerLearned[cdType] = IsSpellLearned(meta.spellID) or onRealCD or (db[cdType] ~= nil)
 		else
-			-- 专业类（奥金/石中盐/月布）：必须拥有对应专业，或学会该专业法术
+			-- 专业类（奥金/月布）：必须拥有对应专业，或学会该专业法术
 			local okProf = hasProf(meta)
-			local okSpell = (cdType ~= "salt") and IsSpellLearned(meta.spellID) or false
+			local okSpell = IsSpellLearned(meta.spellID)
 			playerLearned[cdType] = okProf or okSpell
 		end
 	end
 	skillsDetected = apiAvailable
 
-	-- 自动清除当前角色不属于自身专业的历史误记录
-	if apiAvailable and GetCharKey() then
-		for _, cdType in ipairs(CD_ORDER) do
-			if not playerLearned[cdType] and db[cdType] ~= nil then
-				db[cdType] = nil
-				dbg(L("已清理非本专业记录：") .. CD_META[cdType].label)
-			end
-		end
-	end
+	-- 注意：不再自动删除「检测为未学会」的存档记录。
+	-- 专业接口在登录初期/部分客户端可能拿不到数据，误删会把玩家正在走的CD直接抹掉；
+	-- 是否显示卡片由界面层按 playerLearned / 现有记录决定即可。
 end
 
 local function SyncFromGame(cdType)
 	local meta = CD_META[cdType]
-	-- 没有对应专业的角色不同步该专业CD（防止小号读到账号/残余冷却）
-	if skillsDetected and meta and not meta.requireSpell and not playerLearned[cdType] then
-		return false
-	end
-
+	if not meta then return false end
+	-- 游戏 API 报出真实冷却就是最权威的证据，不再按「专业检测」拦同步：
+	-- 接口抽风、刚重启客户端（GetTime 回绕）、学了同系其他转化配方时，已有CD都能读出来。
 	local MAX_DUR = 10 * 24 * 3600 -- 10天
 	local MIN_DUR = 10 * 60        -- 10分钟（过滤掉 1.5s GCD）
-	local gt = GetTime and GetTime() or 0
+	local now = time()
 
-	local start, duration
+	local bestDur, bestRemain = nil, nil
+	local function consider(rem, dur)
+		rem, dur = SafeNum(rem), SafeNum(dur)
+		if not rem or not dur or dur < MIN_DUR or dur > MAX_DUR then return end
+		if rem < -WARN_BUFFER or rem > MAX_DUR then return end
+		if not bestRemain or rem > bestRemain then
+			bestRemain, bestDur = rem, dur
+		end
+	end
+
+	-- 筛盐器：物品冷却（15846）+ 法术冷却（19566）都查
 	if cdType == "salt" then
-		start, duration = QueryItemCooldown(SALT_ITEM_ID)
-		if not start then
-			start, duration = QuerySpellCooldown(TYPE_TO_SPELL[cdType])
-		end
-	else
-		start, duration = QuerySpellCooldown(TYPE_TO_SPELL[cdType])
-	end
-
-	-- 过滤掉没有冷却或仅为 GCD 的情况
-	if not (start and duration and duration >= MIN_DUR and duration <= MAX_DUR) then
-		return false
-	end
-
-	local epochStart = nil
-	if math.abs(start - gt) <= MAX_DUR then
-		epochStart = GameTimeToEpoch(start)
-		CD[cdType] = duration
-		dbg(string.format(L("[基准A] %s start=GetTime基准，剩余 %.2f 小时"),
-			cdType, (start + duration - gt) / 3600))
-	elseif math.abs(start - time()) <= MAX_DUR then
-		epochStart = start
-		CD[cdType] = duration
-		dbg(string.format(L("[基准B] %s start=time基准，剩余 %.2f 小时"),
-			cdType, (start + duration - time()) / 3600))
-	else
-		local srvNow = nil
-		if GetServerTime then
-			local ok, v = pcall(GetServerTime)
-			if ok and type(v) == "number" then srvNow = v end
-		end
-		if srvNow and srvNow > 0 and math.abs(start - srvNow) <= 30 * 24 * 3600 then
-			epochStart = start
-			CD[cdType] = duration
-			dbg(string.format(L("[基准C] %s start=服务端时间戳，剩余 %.2f 小时"),
-				cdType, (start + duration - srvNow) / 3600))
+		local istart, idur = QueryItemCooldown(SALT_ITEM_ID)
+		if istart and idur then
+			consider(ComputeRemaining(istart, idur), idur)
 		end
 	end
 
-	if not epochStart then
-		dbg(string.format(L("无法判断 %s 的 start 基准（start=%s GetTime=%s time=%s），放弃同步"),
-			cdType, tostring(start), tostring(gt), tostring(time())))
-		return false
+	-- 法术冷却：同系多个法术逐个查（如炼金转化共用冷却），取剩余时间最长的那个
+	for _, spellID in ipairs(GetSpellCandidates(cdType)) do
+		local start, duration, remHint = QuerySpellCooldown(spellID)
+		if duration and duration >= MIN_DUR and duration <= MAX_DUR then
+			if remHint then
+				consider(remHint, duration)
+			elseif start then
+				local rem = ComputeRemaining(start, duration)
+				if rem then
+					consider(rem, duration)
+				else
+					dbg(string.format(L("无法判断 %s 的 start 基准（start=%s GetTime=%s time=%s），放弃同步"),
+						cdType, tostring(start), tostring(GetTime and GetTime()), tostring(now)))
+				end
+			end
+		end
+		-- 配方冷却兜底：C_TradeSkillUI.GetRecipeCooldown 只给剩余秒数，按默认总时长反推开始时间
+		if not bestRemain then
+			local rem = QueryRecipeRemaining(spellID)
+			if rem then
+				consider(rem, meta.defaultCD)
+			end
+		end
+		if bestRemain then break end -- 同系共用冷却，拿到一个有效剩余时间即可
 	end
 
-	local remaining = (epochStart + CD[cdType]) - time()
+	if not bestRemain then return false end
+	local duration = bestDur or meta.defaultCD
+	local epochStart = now + bestRemain - duration
+	local remaining = (epochStart + duration) - now
 	if remaining < -WARN_BUFFER or remaining > MAX_DUR then
 		dbg(string.format(L("%s 剩余时间异常（%.1f 小时），放弃同步"), cdType, remaining / 3600))
 		return false
 	end
 
+	CD[cdType] = duration
 	local charKey = GetCharKey()
 	if not charKey then return false end
 	local db = GetDB()
 	local prev = db[cdType]
 	db[cdType] = epochStart
-	if meta and meta.requireSpell then
-		playerLearned[cdType] = true
-	end
+	playerLearned[cdType] = true
 	-- 若检测到新一轮冷却（开始时间明显更新），重置该项提醒状态
 	if prev and math.abs(epochStart - prev) > 60 and remaining > WARN_BUFFER then
 		local warnKey = charKey .. "|" .. cdType
@@ -687,20 +856,37 @@ local function RecordCD(cdType, silent)
 	lastRecordTime[debounceKey] = now
 
 	local db = GetDB()
-	local start, duration
+	local start, duration, remHint
 	if cdType == "salt" then
-		start, duration = QueryItemCooldown(SALT_ITEM_ID)
-		if not start then
-			start, duration = QuerySpellCooldown(meta.spellID)
+		local st, du = QueryItemCooldown(SALT_ITEM_ID)
+		if du and du >= 600 and du <= 864000 then
+			start, duration = st, du
+		else
+			start, duration, remHint = QuerySpellCooldown(meta.spellID)
 		end
 	else
-		start, duration = QuerySpellCooldown(meta.spellID)
+		for _, spellID in ipairs(GetSpellCandidates(cdType)) do
+			local st, du, hint = QuerySpellCooldown(spellID)
+			if du then
+				start, duration, remHint = st, du, hint
+				break
+			end
+		end
 	end
 
-	if start and start > 0 and duration and duration >= 600 and duration <= 864000 then
-		local epochStart = NormalizeStart(start)
-		db[cdType] = epochStart or now
+	if duration and duration >= 600 and duration <= 864000 then
 		CD[cdType] = duration
+		local epochStart
+		if remHint and remHint > 0 then
+			epochStart = now + remHint - duration
+		elseif start then
+			epochStart = NormalizeStart(start)
+			if not epochStart then
+				local rem = ComputeRemaining(start, duration)
+				if rem then epochStart = now + rem - duration end
+			end
+		end
+		db[cdType] = epochStart or now
 	else
 		db[cdType] = now
 	end
@@ -722,14 +908,17 @@ local function RecordCD(cdType, silent)
 end
 
 local function SyncAllFromGame()
+	local synced = 0
 	for _, cdType in ipairs(CD_ORDER) do
 		local ok = SyncFromGame(cdType)
 		if ok then
+			synced = synced + 1
 			local remaining = GetRemaining(cdType)
 			dbg(string.format(L("从游戏同步到 %s 的CD：时长 %.1f 小时，剩余 %.1f 小时"),
 				CD_META[cdType].label, CD[cdType] / 3600, (remaining or 0) / 3600))
 		end
 	end
+	return synced
 end
 
 -- 自动合并重复角色记录：同名（含只有前半段的旧键）合成一条，逐项保留最新的 CD 时间戳，
@@ -2368,6 +2557,8 @@ UpdateStatusFrame = function()
 end
 
 -- ===================== 斜杠命令 =====================
+local hideHintShown = false
+
 ToggleFrame = function()
 	local f = TransmuteCDStatusFrame
 	if not f then
@@ -2380,10 +2571,17 @@ ToggleFrame = function()
 	end
 	if f:IsShown() then
 		f:Hide()
+		if not hideHintShown then
+			hideHintShown = true
+			print(L("|cffffd154[转化CD]|r 面板已隐藏：点小地图按钮、ESC → 插件 → TransmuteCD，或输入 /tcd 都能重新打开。"))
+		end
 	else
+		-- 每次打开前先从游戏同步一次，保证「已有CD」立刻显示而不是等 30 秒轮询
+		pcall(SyncAllFromGame)
 		f:Show()
 		UpdateStatusFrame()
 	end
+	if RefreshOptionsPanel then RefreshOptionsPanel() end
 end
 
 SLASH_TRANSMUTECD1 = "/tcd"
@@ -2395,10 +2593,13 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 
 	if cmd == "" or cmd == "show" or cmd == "status" then
 		ToggleFrame()
+	elseif cmd == "options" or cmd == "config" or cmd == "设置" then
+		if OpenOptionsPanel then OpenOptionsPanel() end
 	elseif cmd == "prep" or cmd == "bag" or cmd == "备品" then
 		local f = TransmuteCDStatusFrame or CreateStatusFrame()
 		if f then
 			f.activeTab = "prep"
+			pcall(SyncAllFromGame)
 			f:Show()
 			UpdateStatusFrame()
 		end
@@ -2489,10 +2690,13 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 				print(string.format(L("|cffffd154[转化CD]|r 未找到角色 %s 的记录。"), arg))
 			end
 		end
-	elseif cmd == "debug" then
+	elseif cmd == "debug" or cmd == "diag" then
 		print(L("|cffffd154[转化CD]|r 诊断信息："))
 		print("  Version = " .. ADDON_VERSION .. "  locale = " .. tostring(ns.locale))
 		print(L("  当前角色: ") .. tostring(GetCharKey()) .. L("  专业检测=") .. tostring(skillsDetected))
+		print(L("  专业列表: ") .. (#lastProfNames > 0 and table.concat(lastProfNames, ", ") or L("无")))
+		local failed = ns.failedEvents or {}
+		print(L("  事件注册失败: ") .. (#failed > 0 and table.concat(failed, ", ") or L("无")))
 		print("  GetTime() = " .. tostring(GetTime and GetTime()) .. "  time() = " .. tostring(time()))
 		for _, cdType in ipairs(CD_ORDER) do
 			local m = CD_META[cdType]
@@ -2517,13 +2721,352 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 		print(L("  /tcd sound     开启/关闭报警音效"))
 		print(L("  /tcd del 角色名 删除指定角色的旧记录"))
 		print(L("  /tcd reset     重置当前角色CD"))
+		print(L("  /tcd options   打开设置（ESC → 插件 → TransmuteCD）"))
 		print(L("  /tcd debug     输出诊断信息"))
 	else
 		print(L("|cffffd154[转化CD]|r 未知命令，输入 /tcd help 查看帮助。"))
 	end
 end
 
--- ===================== 小地图图标（LibDataBroker） =====================
+-- ===================== 共用提示与入口：小地图按钮 / 插件收纳 / LDB =====================
+local function BuildCDTooltip(tt)
+	if not tt then return end
+	tt:AddLine(L("转化 & 潜心研究 CD"), 1, 0.84, 0.32)
+	local shown = 0
+	for _, cdType in ipairs(CD_ORDER) do
+		local rem = GetRemaining(cdType)
+		if (not skillsDetected) or playerLearned[cdType] or rem ~= nil then
+			local val = rem == nil and L("|cff888888未记录|r")
+				or (rem <= 0 and L("|cff34eb7a已就绪|r") or FormatRemaining(rem))
+			tt:AddDoubleLine(CD_META[cdType].label, val, 0.9, 0.9, 0.9, 1, 1, 1)
+			shown = shown + 1
+		end
+	end
+	if shown == 0 then
+		tt:AddLine(L("当前角色：无相关专业技能"), 0.65, 0.68, 0.75)
+	end
+end
+
+-- ---- 独立小地图按钮（可拖动，不依赖任何第三方小地图插件/LibDBIcon） ----
+local minimapButton
+
+local function GetMinimapRadius()
+	local w = 140
+	if Minimap and Minimap.GetWidth then
+		local ok, v = pcall(Minimap.GetWidth, Minimap)
+		if ok and type(v) == "number" and v > 40 then w = v end
+	end
+	return w * 0.5 + 12
+end
+
+local function UpdateMinimapButtonPosition()
+	if not minimapButton or not Minimap or not Minimap.GetCenter then return end
+	local angle = tonumber(GetSettings().minimapAngle) or 220
+	local rad = math.rad(angle)
+	local radius = GetMinimapRadius()
+	minimapButton:ClearAllPoints()
+	minimapButton:SetPoint("CENTER", Minimap, "CENTER", math.cos(rad) * radius, math.sin(rad) * radius)
+end
+
+local function CreateMinimapButton()
+	if minimapButton then return minimapButton end
+	-- 必须挂在 Minimap 下（与 LibDBIcon 一致）：EllesmereUI 等小地图插件的「收纳」只扫描 Minimap 的子按钮，
+	-- 挂 UIParent 会永远不进收纳列表
+	local btn = CreateRoundedFrame("Button", "TransmuteCDMinimapButton", Minimap or UIParent)
+	btn:SetSize(32, 32)
+	btn:SetFrameStrata("MEDIUM")
+	btn:SetFrameLevel(8)
+	btn:SetClampedToScreen(true)
+	btn:EnableMouse(true)
+	btn:SetMovable(true)
+	btn:RegisterForDrag("LeftButton")
+	btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+	ApplyRoundedStyle(btn, 9, 2, 0.08, 0.07, 0.05, 0.95, 0.95, 0.76, 0.26, 0.92)
+
+	btn.icon = btn:CreateTexture(nil, "ARTWORK")
+	btn.icon:SetPoint("CENTER", btn, "CENTER", 0, 0)
+	btn.icon:SetSize(22, 22)
+	btn.icon:SetTexture("Interface\\Icons\\INV_Misc_StoneTablet_05")
+	btn.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+	btn:SetScript("OnEnter", function(self)
+		self:SetRoundedBorderColor(1.0, 0.88, 0.42, 1.0)
+		self:SetRoundedBgColor(0.16, 0.13, 0.07, 0.98)
+		GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+		BuildCDTooltip(GameTooltip)
+		GameTooltip:AddLine(" ")
+		GameTooltip:AddLine(L("左键：显示/隐藏主面板"), 0.62, 0.88, 1.0)
+		GameTooltip:AddLine(L("右键：打开设置 · 按住左键拖动可调整位置"), 0.62, 0.88, 1.0)
+		GameTooltip:Show()
+	end)
+	btn:SetScript("OnLeave", function(self)
+		self:SetRoundedBorderColor(0.95, 0.76, 0.26, 0.92)
+		self:SetRoundedBgColor(0.08, 0.07, 0.05, 0.95)
+		GameTooltip:Hide()
+	end)
+	btn:SetScript("OnClick", function(self, button)
+		-- 拖动松手后 0.5 秒内的点击忽略，避免拖完位置顺手把面板切出来
+		if self._dragAt and (GetTime() - self._dragAt) < 0.5 then return end
+		if button == "RightButton" then
+			if OpenOptionsPanel then OpenOptionsPanel() end
+		else
+			ToggleFrame()
+		end
+	end)
+	btn:SetScript("OnDragStart", function(self)
+		self._dragAt = GetTime()
+		self:SetScript("OnUpdate", function(frame)
+			if not Minimap or not Minimap.GetCenter then return end
+			local mx, my = Minimap:GetCenter()
+			if not mx or not my then return end
+			local scale = frame:GetEffectiveScale()
+			local cx, cy = GetCursorPosition()
+			if not cx or not cy or not scale or scale == 0 then return end
+			cx, cy = cx / scale, cy / scale
+			local atan2 = math.atan2 or math.atan
+			GetSettings().minimapAngle = math.deg(atan2(cy - my, cx - mx))
+			UpdateMinimapButtonPosition()
+		end)
+	end)
+	btn:SetScript("OnDragStop", function(self)
+		self:SetScript("OnUpdate", nil)
+		self._dragAt = GetTime()
+	end)
+	minimapButton = btn
+	return btn
+end
+
+local function UpdateMinimapButtonVisibility()
+	if GetSettings().minimapButton == false then
+		if minimapButton then minimapButton:Hide() end
+		return
+	end
+	local btn = CreateMinimapButton()
+	UpdateMinimapButtonPosition()
+	btn:Show()
+end
+
+-- ---- ESC → 插件 → TransmuteCD 设置面板 ----
+local optionsPanel
+local optionsCategory
+
+local function CreateOptionCheck(parent, y, labelText, onToggle)
+	local cb = CreateRoundedFrame("CheckButton", nil, parent)
+	cb:SetSize(20, 20)
+	cb:SetPoint("TOPLEFT", parent, "TOPLEFT", 22, y)
+	ApplyRoundedStyle(cb, 7, 2, 0.08, 0.09, 0.13, 0.95, 0.72, 0.62, 0.32, 0.85)
+	cb.mark = cb:CreateTexture(nil, "OVERLAY")
+	cb.mark:SetPoint("CENTER", cb, "CENTER", 0, 0)
+	cb.mark:SetSize(10, 10)
+	cb.mark:SetColorTexture(1.0, 0.84, 0.34, 1.0)
+	cb.label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	cb.label:SetPoint("LEFT", cb, "RIGHT", 8, 0)
+	cb.label:SetText(labelText)
+	cb:SetScript("OnClick", function(self)
+		onToggle(not self._checked)
+	end)
+	cb:SetScript("OnEnter", function(self)
+		self:SetRoundedBorderColor(1.0, 0.86, 0.40, 1.0)
+	end)
+	cb:SetScript("OnLeave", function(self)
+		self:SetRoundedBorderColor(0.72, 0.62, 0.32, 0.85)
+	end)
+	return cb
+end
+
+local function SetCheckState(cb, checked)
+	if not cb then return end
+	cb._checked = checked and true or false
+	if cb._checked then
+		cb.mark:Show()
+	else
+		cb.mark:Hide()
+	end
+end
+
+local function CreateOptionsPanel()
+	if optionsPanel then return optionsPanel end
+	local p = CreateFrame("Frame", "TransmuteCDOptionsPanel", UIParent)
+	p:SetSize(560, 340)
+	p:Hide()
+	p.name = "TransmuteCD"
+	optionsPanel = p
+
+	local title = p:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+	title:SetPoint("TOPLEFT", p, "TOPLEFT", 18, -16)
+	title:SetText(L("TransmuteCD · 健忘助手"))
+	title:SetTextColor(1.0, 0.84, 0.34)
+
+	local sub = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
+	sub:SetText(L("冷却监控 · 出门备品 · 团本必备"))
+	sub:SetTextColor(0.62, 0.66, 0.74)
+
+	local frameBtn = CreateStyledButton(p, 150, 28, L("显示主面板"), {
+		bg = { 0.10, 0.25, 0.36, 0.94 },
+		hover = { 0.15, 0.36, 0.52, 1.0 },
+		bd = { 0.36, 0.74, 0.94, 0.85 },
+		txt = { 0.86, 0.96, 1.0 },
+		fontSize = 11,
+	})
+	frameBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -78)
+	frameBtn.tooltipText = L("显示 / 隐藏主面板")
+	frameBtn:SetScript("OnClick", function()
+		ToggleFrame()
+		-- 从设置页点「显示主面板」时顺手关掉设置窗口，否则主面板会被 ESC 设置页挡在下面
+		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() and HideUIPanel then
+			if SettingsPanel and SettingsPanel:IsShown() then pcall(HideUIPanel, SettingsPanel) end
+			if InterfaceOptionsFrame and InterfaceOptionsFrame:IsShown() then pcall(HideUIPanel, InterfaceOptionsFrame) end
+		end
+	end)
+	p.frameBtn = frameBtn
+
+	p.minimapChk = CreateOptionCheck(p, -120, L("显示小地图按钮（可拖动）"), function(on)
+		GetSettings().minimapButton = on
+		UpdateMinimapButtonVisibility()
+		RefreshOptionsPanel()
+	end)
+
+	p.soundChk = CreateOptionCheck(p, -150, L("报警音效（冷却前 2 分钟 + 就绪）"), function(on)
+		GetSettings().soundEnabled = on
+		RefreshOptionsPanel()
+	end)
+
+	local syncBtn = CreateStyledButton(p, 150, 28, L("立即读取游戏内CD"), {
+		bg = { 0.08, 0.30, 0.19, 0.94 },
+		hover = { 0.12, 0.44, 0.28, 1.0 },
+		bd = { 0.28, 0.86, 0.54, 0.86 },
+		txt = { 0.84, 1.0, 0.90 },
+		fontSize = 11,
+	})
+	syncBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -188)
+	syncBtn.tooltipText = L("重新从游戏 API 读取当前角色正在冷却中的转化 / 研究")
+	syncBtn:SetScript("OnClick", function()
+		pcall(UpdatePlayerSkills)
+		local synced = 0
+		local ok, res = pcall(SyncAllFromGame)
+		if ok and type(res) == "number" then synced = res end
+		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+			UpdateStatusFrame()
+		end
+		if synced > 0 then
+			print(string.format(L("|cffffd154[转化CD]|r 已从游戏同步 %d 项正在冷却的技能。"), synced))
+		else
+			print(L("|cffffd154[转化CD]|r 游戏内没有检测到正在冷却的转化 / 研究（若刚使用过，请等冷却数据刷新后再点一次）。"))
+		end
+	end)
+
+	local testBtn = CreateStyledButton(p, 130, 28, L("测试预警弹窗"), {
+		bg = { 0.38, 0.27, 0.08, 0.94 },
+		hover = { 0.54, 0.38, 0.12, 1.0 },
+		bd = { 0.96, 0.76, 0.26, 0.88 },
+		txt = { 1.0, 0.93, 0.74 },
+		fontSize = 11,
+	})
+	testBtn:SetPoint("LEFT", syncBtn, "RIGHT", 10, 0)
+	testBtn.tooltipText = L("立即预览 2 分钟预警弹窗并试听音效")
+	testBtn:SetScript("OnClick", function()
+		PlayAlertSound("warning")
+		ShowAlertPopup(GetCharKey(), "research", "pre", 119)
+	end)
+
+	local tip = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	tip:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -232)
+	tip:SetWidth(500)
+	tip:SetJustifyH("LEFT")
+	tip:SetTextColor(0.58, 0.62, 0.70)
+	tip:SetText(L("面板隐藏后，可随时用以下方式重新打开：\n· 点击小地图旁的插件图标（可在上面关闭显示）\n· ESC → 插件 → TransmuteCD → 点「显示主面板」\n· 点击小地图「插件收纳」里的 TransmuteCD 图标\n· 输入 /tcd 或 /tcd options"))
+
+	local ver = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	ver:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 18, 14)
+	ver:SetTextColor(0.48, 0.52, 0.60)
+	ver:SetText(string.format(L("版本 %s · /tcd help 查看全部命令"), ADDON_VERSION))
+
+	RefreshOptionsPanel()
+	return p
+end
+
+RefreshOptionsPanel = function()
+	local p = optionsPanel
+	if not p then return end
+	local s = GetSettings()
+	if p.frameBtn then
+		p.frameBtn.label:SetText((TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown()) and L("隐藏主面板") or L("显示主面板"))
+	end
+	SetCheckState(p.minimapChk, s.minimapButton ~= false)
+	SetCheckState(p.soundChk, s.soundEnabled)
+end
+
+OpenOptionsPanel = function()
+	local p = CreateOptionsPanel()
+	RefreshOptionsPanel()
+	if optionsCategory and Settings and Settings.OpenToCategory then
+		local id = optionsCategory.ID
+		if not id and optionsCategory.GetID then
+			local ok, v = pcall(optionsCategory.GetID, optionsCategory)
+			if ok then id = v end
+		end
+		if id then
+			local ok = pcall(Settings.OpenToCategory, id)
+			if ok then return end
+		end
+	end
+	if InterfaceOptionsFrame_OpenToCategory then
+		pcall(InterfaceOptionsFrame_OpenToCategory, p)
+		pcall(InterfaceOptionsFrame_OpenToCategory, p)
+		return
+	end
+	if Settings and Settings.OpenToCategory and optionsCategory then
+		local ok = pcall(Settings.OpenToCategory, optionsCategory)
+		if ok then return end
+	end
+	-- 实在打不开设置页，退回主面板，至少不让按钮失效
+	ToggleFrame()
+end
+
+local function RegisterOptionsPanel()
+	local p = CreateOptionsPanel()
+	-- 现代客户端（10.0+ / 无限服 16001）：Settings API
+	if Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory then
+		local ok, category = pcall(Settings.RegisterCanvasLayoutCategory, p, "TransmuteCD")
+		if ok and category then
+			pcall(Settings.RegisterAddOnCategory, category)
+			optionsCategory = category
+			return
+		end
+	end
+	-- 旧客户端兜底
+	if InterfaceOptions_AddCategory then
+		pcall(InterfaceOptions_AddCategory, p)
+	end
+end
+
+-- ---- 小地图「插件收纳」（Addon Compartment，TOC 里 AddonCompartmentFunc 指向这里） ----
+-- 必须全局函数，名字与 TOC 中声明完全一致
+_G.TransmuteCD_OnAddonCompartmentClick = function(addonName, button)
+	if button == "RightButton" then
+		if OpenOptionsPanel then OpenOptionsPanel() end
+	else
+		ToggleFrame()
+	end
+end
+
+_G.TransmuteCD_OnAddonCompartmentEnter = function(addonName)
+	if not GameTooltip then return end
+	local owner = AddonCompartmentFrame or UIParent
+	local ok = pcall(GameTooltip.SetOwner, GameTooltip, owner, "ANCHOR_BOTTOMLEFT")
+	if not ok then pcall(GameTooltip.SetOwner, GameTooltip, UIParent, "ANCHOR_CURSOR") end
+	BuildCDTooltip(GameTooltip)
+	GameTooltip:AddLine(" ")
+	GameTooltip:AddLine(L("左键：显示/隐藏主面板 · 右键：设置"), 0.62, 0.88, 1.0)
+	GameTooltip:Show()
+end
+
+_G.TransmuteCD_OnAddonCompartmentLeave = function(addonName)
+	if GameTooltip then GameTooltip:Hide() end
+end
+
+-- ===================== 小地图图标（LibDataBroker，给 Titan Panel / 巧克力条等用） =====================
 local function SetupBroker()
 	local LDB = LibStub and LibStub("LibDataBroker-1.1", true)
 	if not LDB then return end
@@ -2532,25 +3075,14 @@ local function SetupBroker()
 		icon = "Interface\\Icons\\INV_Misc_StoneTablet_05",
 		text = L("转化CD"),
 		OnClick = function(_, button)
-			if button == "LeftButton" then
+			if button == "RightButton" then
+				if OpenOptionsPanel then OpenOptionsPanel() end
+			else
 				ToggleFrame()
 			end
 		end,
 		OnTooltipShow = function(tt)
-			tt:AddLine(L("转化 & 潜心研究 CD"), 1, 0.84, 0.32)
-			local shown = 0
-			for _, cdType in ipairs(CD_ORDER) do
-				if (not skillsDetected) or playerLearned[cdType] or (GetRemaining(cdType) ~= nil) then
-					local rem = GetRemaining(cdType)
-					local val = rem == nil and L("|cff888888未记录|r")
-						or (rem <= 0 and L("|cff34eb7a已就绪|r") or FormatRemaining(rem))
-					tt:AddDoubleLine(CD_META[cdType].label, val, 0.9, 0.9, 0.9, 1, 1, 1)
-					shown = shown + 1
-				end
-			end
-			if shown == 0 then
-				tt:AddLine(L("当前角色：无相关专业技能"), 0.65, 0.68, 0.75)
-			end
+			BuildCDTooltip(tt)
 			tt:AddLine(" ")
 			tt:AddLine(L("左键打开状态面板 · /tcd help 查看命令"), 0.65, 0.72, 0.82)
 		end,
@@ -2558,18 +3090,24 @@ local function SetupBroker()
 end
 
 -- ===================== 事件注册与主循环 =====================
-local eventFrame = CreateFrame("Frame")
-eventFrame:RegisterEvent("ADDON_LOADED")
-eventFrame:RegisterEvent("PLAYER_LOGIN")
-eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
-eventFrame:RegisterEvent("CHAT_MSG_SYSTEM")
-eventFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
-eventFrame:RegisterEvent("SPELL_UPDATE_COOLDOWN")
-eventFrame:RegisterEvent("SKILL_LINES_CHANGED")
-eventFrame:RegisterEvent("SPELLS_CHANGED")
-eventFrame:RegisterEvent("BAG_UPDATE_DELAYED")
-eventFrame:RegisterEvent("PLAYER_TALENT_UPDATE")
+local eventFrame = CreateFrame("Frame", nil, UIParent)
+ns.failedEvents = {}
+-- 个别客户端 / 拦截类插件会把某些事件判成「受保护」，注册失败会抛
+-- ADDON_ACTION_FORBIDDEN 并中断整个文件（插件完全不加载）。逐个 pcall，失败只跳过该事件。
+local function SafeRegister(frame, event)
+	if type(event) ~= "string" or type(frame.RegisterEvent) ~= "function" then return false end
+	local ok = pcall(frame.RegisterEvent, frame, event)
+	if not ok then table.insert(ns.failedEvents, event) end
+	return ok
+end
+
+for _, ev in ipairs({
+	"ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "CHAT_MSG_SYSTEM",
+	"COMBAT_LOG_EVENT_UNFILTERED", "UNIT_SPELLCAST_SUCCEEDED", "SPELL_UPDATE_COOLDOWN",
+	"SKILL_LINES_CHANGED", "SPELLS_CHANGED", "BAG_UPDATE_DELAYED", "PLAYER_TALENT_UPDATE",
+}) do
+	SafeRegister(eventFrame, ev)
+end
 
 local loginPrepAnnounced = false
 local function AnnounceLoginPrep()
@@ -2596,12 +3134,27 @@ local function Init()
 	pcall(CreateStatusFrame)
 	pcall(CreateAlertPopup)
 	pcall(SetupBroker)
+	pcall(RegisterOptionsPanel)
+	pcall(UpdateMinimapButtonVisibility)
 	pcall(CleanInvalidData)
 	pcall(SyncAllFromGame)
 	pcall(CheckReminders)
 	pcall(CheckAmmoAlert)
+	if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+		UpdateStatusFrame()
+	end
 	if C_Timer and C_Timer.After then
 		C_Timer.After(3, AnnounceLoginPrep)
+		-- 登录瞬间专业/冷却数据可能还没下发：补几次同步，保证「已有CD」能自动读出来
+		for _, delay in ipairs({ 1, 3, 6, 12 }) do
+			C_Timer.After(delay, function()
+				pcall(UpdatePlayerSkills)
+				pcall(SyncAllFromGame)
+				if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
+					UpdateStatusFrame()
+				end
+			end)
+		end
 	end
 end
 
