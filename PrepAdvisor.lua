@@ -715,21 +715,23 @@ local CLASS_REAGENTS = {
 }
 
 -- ===================== 无限服 11 大专业营地/帐篷设施 =====================
-local TENT_TOY_ID = 288185 -- 无限服资深冒险者的探险帐篷
+local TENT_TOY_ID = 288185 -- 冒险者帐篷（无限服玩具，客户端名称）
 
+-- 名称与物品 ID 以客户端数据为准（Polestar / DungeonsForeverProf 同源）：
+-- 每个设施都带真实物品 ID，防止中文名撞词（例如锻造设施的「磨刀石」与战士消耗品「劣质磨刀石」同名）
 local CAMP_FACILITIES = {
-	{ profID = 186, profNames = { L("采矿"), "Mining" },         item = L("磁石"),     buff = L("+90近战攻强"),    keywords = { L("磁石") } },
-	{ profID = 356, profNames = { L("钓鱼"), "Fishing" },        item = L("鱼缸"),     buff = L("+8%全属性"),      keywords = { L("鱼缸") } },
-	{ profID = 165, profNames = { L("制皮"), "Leatherworking" }, item = L("帐篷"),     buff = L("补充双倍经验"),   keywords = { L("帐篷") }, checkTentToy = true },
-	{ profID = 164, profNames = { L("锻造"), "Blacksmithing" },  item = L("磨刀轮"),   buff = L("+34力量"),        keywords = { L("磨刀轮"), L("砂轮") } },
-	{ profID = 182, profNames = { L("草药"), "Herbalism" },      item = L("熏香蜡烛"), buff = L("+25智力"),        keywords = { L("熏香"), L("蜡烛") } },
-	{ profID = 333, profNames = { L("附魔"), "Enchanting" },     item = L("鲁特琴"),   buff = L("+全属性/护甲抗"), keywords = { L("鲁特琴") } },
-	{ profID = 197, profNames = { L("裁缝"), "Tailoring" },      item = L("阵营旗帜"), buff = L("+32精神"),        keywords = { L("旗帜") } },
-	{ profID = 129, profNames = { L("急救"), "First Aid" },      item = L("急救包"),   buff = L("+56耐力"),        keywords = { L("急救包") } },
-	{ profID = 171, profNames = { L("炼金"), "Alchemy" },        item = L("魔法井"),   buff = L("5秒回29蓝"),      keywords = { L("魔法井") } },
-	{ profID = 202, profNames = { L("工程"), "Engineering" },    item = L("机器人"),   buff = L("随身修装/买物"),  keywords = { L("机器人"), L("修理") } },
-	{ profID = 393, profNames = { L("剥皮"), "Skinning" },       item = L("营地椅"),   buff = L("+2%暴击率"),      keywords = { L("营地椅"), L("椅子") } },
-	{ profID = 185, profNames = { L("烹饪"), "Cooking" },        item = L("营火材料"), buff = L("生火摆设施"),     keywords = { L("普通木柴"), L("燧石") }, itemIDs = { 4470, 4471 } },
+	{ profID = 186, profNames = { L("采矿"), "Mining" },         item = L("磁石"),           buff = L("+90近战攻强"),    itemIDs = { 279960 },                    keywords = { L("磁石") } },
+	{ profID = 356, profNames = { L("钓鱼"), "Fishing" },        item = L("鱼缸"),           buff = L("+8%全属性"),      itemIDs = { 279967 },                    keywords = { L("鱼缸") } },
+	{ profID = 165, profNames = { L("制皮"), "Leatherworking" }, item = L("营地帐篷"),       buff = L("补充双倍经验"),   itemIDs = { 279978, 279941, 279945 },    keywords = { L("营地帐篷") }, checkTentToy = true },
+	{ profID = 164, profNames = { L("锻造"), "Blacksmithing" },  item = L("磨刀石"),         buff = L("+34力量"),        itemIDs = { 279944 },                    keywords = {} },
+	{ profID = 182, profNames = { L("草药"), "Herbalism" },      item = L("熏香蜡烛"),       buff = L("+25智力"),        itemIDs = { 279962 },                    keywords = { L("熏香蜡烛") } },
+	{ profID = 333, profNames = { L("附魔"), "Enchanting" },     item = L("附魔的鲁特琴"),   buff = L("+全属性/护甲抗"), itemIDs = { 279976 },                    keywords = { L("附魔的鲁特琴") } },
+	{ profID = 197, profNames = { L("裁缝"), "Tailoring" },      item = L("阵营旗帜"),       buff = L("+32精神"),        itemIDs = { 279972, 279973 },            keywords = { L("阵营旗帜") } },
+	{ profID = 129, profNames = { L("急救"), "First Aid" },      item = L("急救包"),         buff = L("+56耐力"),        itemIDs = { 279968 },                    keywords = { L("急救包") } },
+	{ profID = 171, profNames = { L("炼金"), "Alchemy" },        item = L("法力之井"),       buff = L("5秒回29蓝"),      itemIDs = { 279956 },                    keywords = { L("法力之井") } },
+	{ profID = 202, profNames = { L("工程"), "Engineering" },    item = L("试剂机器人"),     buff = L("随身修装/买物"),  itemIDs = { 279950, 279949 },            keywords = { L("试剂机器人") } },
+	{ profID = 393, profNames = { L("剥皮"), "Skinning" },       item = L("营地椅子"),       buff = L("+2%暴击率"),      itemIDs = { 279979 },                    keywords = { L("营地椅子") } },
+	{ profID = 185, profNames = { L("烹饪"), "Cooking" },        item = L("基础营火工具包"), buff = L("生火摆设施"),     itemIDs = { 279981, 279961, 279974 },    keywords = { L("营火工具包") } },
 }
 
 -- ===================== 名称一律以客户端为准 =====================
@@ -1090,12 +1092,15 @@ function Prep.Evaluate()
 			if fac.checkTentToy and HasTentToy() then
 				cnt = 1
 			else
-				if fac.itemIDs then
+				if fac.itemIDs and #fac.itemIDs > 0 then
 					for _, id in ipairs(fac.itemIDs) do
 						cnt = cnt + GetBagCount(id)
 					end
 				end
-				cnt = cnt + CountByKeywords(bagNames, fac.keywords)
+				-- 物品 ID 查不到时才退回关键词（避免与同名消耗品如「劣质磨刀石」撞词重复计数）
+				if cnt == 0 and fac.keywords and #fac.keywords > 0 then
+					cnt = CountByKeywords(bagNames, fac.keywords)
+				end
 			end
 			local ok = cnt > 0
 			table.insert(camp, {
