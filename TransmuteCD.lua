@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
 local L = ns.L or function(s) return s end
 
-local ADDON_VERSION = "2.6.1" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+local ADDON_VERSION = "2.6.2" -- 与 TransmuteCD.toc 的 ## Version 保持一致
 ns.version = ADDON_VERSION
 
 -- ===================== 诊断日志 =====================
@@ -1048,14 +1048,55 @@ end
 -- UNIT_SPELLCAST_SUCCEEDED 两条通路覆盖。
 
 -- ===================== 声音与屏幕提示 =====================
+-- 不用 UIErrorsFrame / RaidNotice_AddMessage(RaidWarningFrame)：这两个是暴雪受保护 UI，
+-- 从插件调用会被判定「该功能只对暴雪的UI开放」并弹「TransmuteCD 已被禁用」对话框（日誌、弹药提醒都会触发）。
+-- 改为自绘屏幕中上方提示条，4 秒自动消失。
+local centerMsgFrame
+local centerMsgSeq = 0
+local function EnsureCenterMsgFrame()
+	if centerMsgFrame then return centerMsgFrame end
+	local f = CreateFrame("Frame", "TransmuteCDCenterMessage", UIParent)
+	f:SetSize(600, 52)
+	f:SetPoint("CENTER", UIParent, "CENTER", 0, 165)
+	f:SetFrameStrata("HIGH")
+	f:SetFrameLevel(60)
+	f:Hide()
+	local bg = f:CreateTexture(nil, "BACKGROUND")
+	bg:SetAllPoints(f)
+	bg:SetColorTexture(0.06, 0.05, 0.03, 0.82)
+	local topLine = f:CreateTexture(nil, "ARTWORK")
+	topLine:SetPoint("TOPLEFT")
+	topLine:SetPoint("TOPRIGHT")
+	topLine:SetHeight(1)
+	topLine:SetColorTexture(0.85, 0.68, 0.28, 0.85)
+	local bottomLine = f:CreateTexture(nil, "ARTWORK")
+	bottomLine:SetPoint("BOTTOMLEFT")
+	bottomLine:SetPoint("BOTTOMRIGHT")
+	bottomLine:SetHeight(1)
+	bottomLine:SetColorTexture(0.85, 0.68, 0.28, 0.85)
+	local fs = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+	fs:SetPoint("CENTER", f, "CENTER", 0, 0)
+	fs:SetWidth(580)
+	fs:SetJustifyH("CENTER")
+	fs:SetShadowOffset(1, -1)
+	fs:SetShadowColor(0, 0, 0, 1)
+	f.text = fs
+	centerMsgFrame = f
+	return f
+end
+
 local function ShowCenterMessage(msg, r, g, b)
-	r, g, b = r or 1.0, g or 0.82, b or 0.15
-	if UIErrorsFrame then
-		UIErrorsFrame:AddMessage(msg, r, g, b, 1.0)
-	end
-	if RaidWarningFrame and RaidNotice_AddMessage then
-		local info = ChatTypeInfo and ChatTypeInfo["RAID_WARNING"] or { r = r, g = g, b = b }
-		RaidNotice_AddMessage(RaidWarningFrame, msg, info)
+	if not msg or msg == "" then return end
+	local f = EnsureCenterMsgFrame()
+	f.text:SetText(msg)
+	f.text:SetTextColor(r or 1.0, g or 0.82, b or 0.15)
+	f:Show()
+	centerMsgSeq = centerMsgSeq + 1
+	local seq = centerMsgSeq
+	if C_Timer and C_Timer.After then
+		C_Timer.After(4, function()
+			if seq == centerMsgSeq and centerMsgFrame then centerMsgFrame:Hide() end
+		end)
 	end
 end
 
