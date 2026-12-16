@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
 local L = ns.L or function(s) return s end
 
-local ADDON_VERSION = "2.6.3" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+local ADDON_VERSION = "2.6.4" -- 与 TransmuteCD.toc 的 ## Version 保持一致
 ns.version = ADDON_VERSION
 
 -- ===================== 诊断日志 =====================
@@ -1032,11 +1032,23 @@ local function CleanInvalidData()
 	return cleaned
 end
 
+-- 聊天消息在新客户端的部分场景下是秘密字符串（secret string），不能直接调用 :find/:sub 等方法，
+-- 否则会报「尝试索引秘密字符串值」。先判断再查找，并用 pcall 兜底。
+local function SafeStringFind(text, pattern)
+	if type(text) ~= "string" or type(pattern) ~= "string" then return nil end
+	if IsSecretValue(text) or IsSecretValue(pattern) then return nil end
+	local ok, pos = pcall(string.find, text, pattern, 1, true)
+	if ok then return pos end
+	return nil
+end
+
 local function OnChatMessage(self, event, ...)
 	local text = ...
-	if not text then return end
+	if not text or IsSecretValue(text) then return end
+	local isCraftMsg = SafeStringFind(text, L("制造")) or SafeStringFind(text, L("获得")) or SafeStringFind(text, L("转化"))
+	if not isCraftMsg then return end
 	for product, cdType in pairs(PRODUCTS) do
-		if (text:find(L("制造")) or text:find(L("获得")) or text:find(L("转化"))) and text:find(product) then
+		if SafeStringFind(text, product) then
 			RecordCD(cdType)
 			return
 		end
@@ -3223,8 +3235,9 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 		OnChatMessage(self, event, ...)
 	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
 		local unit, _, spellID = ...
-		if unit == "player" and SPELL_TO_TYPE[spellID] then
-			RecordCD(SPELL_TO_TYPE[spellID])
+		if not IsSecretValue(unit) and not IsSecretValue(spellID) and unit == "player" then
+			local cdType = SPELL_TO_TYPE[spellID]
+			if cdType then RecordCD(cdType) end
 		end
 	elseif event == "SPELL_UPDATE_COOLDOWN" then
 		SyncAllFromGame()
