@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
 local L = ns.L or function(s) return s end
 
-local ADDON_VERSION = "2.6.0" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+local ADDON_VERSION = "2.6.1" -- 与 TransmuteCD.toc 的 ## Version 保持一致
 ns.version = ADDON_VERSION
 
 -- ===================== 诊断日志 =====================
@@ -1043,17 +1043,9 @@ local function OnChatMessage(self, event, ...)
 	end
 end
 
-local function OnCombatLogEvent()
-	if not CombatLogGetCurrentEventInfo then return end
-	local _, subEvent, _, sourceGUID, _, _, _, _, _, _, _, _, spellID = CombatLogGetCurrentEventInfo()
-	-- 仅在施法成功时记录（避免 25 秒施法的潜心研究被打断时误记）
-	if subEvent ~= "SPELL_CAST_SUCCESS" then return end
-	if sourceGUID ~= UnitGUID("player") then return end
-	local cdType = SPELL_TO_TYPE[spellID]
-	if cdType then
-		RecordCD(cdType)
-	end
-end
+-- 注意：不注册 COMBAT_LOG_EVENT_UNFILTERED。部分客户端/拦截类插件会把该事件判成受保护，
+-- 即使 pcall 包住也会在聊天栏打印 ADDON_ACTION_FORBIDDEN；施法记录由 CHAT_MSG_SYSTEM 与
+-- UNIT_SPELLCAST_SUCCEEDED 两条通路覆盖。
 
 -- ===================== 声音与屏幕提示 =====================
 local function ShowCenterMessage(msg, r, g, b)
@@ -3103,7 +3095,7 @@ end
 
 for _, ev in ipairs({
 	"ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "CHAT_MSG_SYSTEM",
-	"COMBAT_LOG_EVENT_UNFILTERED", "UNIT_SPELLCAST_SUCCEEDED", "SPELL_UPDATE_COOLDOWN",
+	"UNIT_SPELLCAST_SUCCEEDED", "SPELL_UPDATE_COOLDOWN",
 	"SKILL_LINES_CHANGED", "SPELLS_CHANGED", "BAG_UPDATE_DELAYED", "PLAYER_TALENT_UPDATE",
 }) do
 	SafeRegister(eventFrame, ev)
@@ -3188,8 +3180,6 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 		end
 	elseif event == "CHAT_MSG_SYSTEM" then
 		OnChatMessage(self, event, ...)
-	elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
-		OnCombatLogEvent()
 	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
 		local unit, _, spellID = ...
 		if unit == "player" and SPELL_TO_TYPE[spellID] then

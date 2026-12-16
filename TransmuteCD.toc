@@ -4,7 +4,7 @@
 ## Notes: Tracks Arcanite Bar / Refined Deeprock Salt / Mooncloth / Focused Research cooldowns with a 2-minute warning popup and sound alert; suggests travel consumables and a role-based raid kit (flasks / elixirs / potions) with Auctionator price checks.
 ## Notes-zhCN: 监控奥金锭/石中盐/月布/潜心研究CD；出门备品Top3 + 团本必备整套（合剂/药剂/药水），联动拍卖行比价
 ## Author: maobaby2010
-## Version: 2.6.0
+## Version: 2.6.1
 ## SavedVariables: TransmuteCDDB
 ## OptionalDeps: Auctionator, DungeonsForever, LibDataBroker-1.1
 ## IconTexture: Interface\Icons\INV_Misc_StoneTablet_05
