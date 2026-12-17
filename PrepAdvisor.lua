@@ -58,9 +58,156 @@ local HYBRID_SPECS = {
 	},
 }
 
--- 检测当前角色投入点数最多的天赋系（返回 1/2/3 及系名，兼容怀旧3系天赋与正式服专精API）
+-- 原生专精 ID → 职业 + 系名 + 职责（通用/正式服框架，含德鲁伊 4 系守护）
+local SPEC_ID_SPEC = {
+	[102] = { class = "DRUID",   specName = L("平衡"), role = "caster" },
+	[103] = { class = "DRUID",   specName = L("野性"), role = "feral"  },
+	[104] = { class = "DRUID",   specName = L("守护"), role = "feral"  },
+	[105] = { class = "DRUID",   specName = L("恢复"), role = "healer" },
+	[65]  = { class = "PALADIN", specName = L("神圣"), role = "healer" },
+	[66]  = { class = "PALADIN", specName = L("防护"), role = "warrior" },
+	[70]  = { class = "PALADIN", specName = L("惩戒"), role = "warrior" },
+	[262] = { class = "SHAMAN",  specName = L("元素"), role = "caster" },
+	[263] = { class = "SHAMAN",  specName = L("增强"), role = "feral"  },
+	[264] = { class = "SHAMAN",  specName = L("恢复"), role = "healer" },
+	[256] = { class = "PRIEST",  specName = L("戒律"), role = "healer" },
+	[257] = { class = "PRIEST",  specName = L("神圣"), role = "healer" },
+	[258] = { class = "PRIEST",  specName = L("暗影"), role = "caster" },
+}
+
+-- secret value 保护：限制状态下客户端会把返回值套上只读保护，直接比较/运算会报错
+local function IsSecret(v)
+	if type(issecretvalue) == "function" then
+		local ok, res = pcall(issecretvalue, v)
+		if ok then return res and true or false end
+	end
+	if type(canaccessvalue) == "function" then
+		local ok, res = pcall(canaccessvalue, v)
+		if ok and res == false then return true end
+	end
+	return false
+end
+
+local function PublicNumber(v)
+	if type(v) ~= "number" or IsSecret(v) then return nil end
+	return v
+end
+
+local function PublicString(v)
+	if type(v) ~= "string" or IsSecret(v) or v == "" then return nil end
+	return v
+end
+
+-- 无限服的「三系」（平衡 / 野性战斗 / 恢复 等）本质是 Trait 天赋树分组，不是零售的专精：
+-- 原生 GetSpecialization 只反映职业级专精（切天赋树不变），GetTalentTabInfo 也不可靠。
+-- 必须读当前天赋组「已应用配置」里每棵天赋树的实际投入点数来定主系（与 YUI 的 Forever 适配一致）。
+local function DetectTraitTree()
+	local info, traits = C_SpecializationInfo, C_Traits
+	if type(info) ~= "table" or type(traits) ~= "table" then return nil end
+	if type(info.GetActiveSpecGroup) ~= "function"
+		or type(info.GetCombatConfigIDForSpecGroup) ~= "function"
+		or type(traits.GetConfigInfo) ~= "function"
+		or type(traits.GetGroupDisplayInfoByTreeID) ~= "function"
+		or type(traits.GetGroupCurrencyInfo) ~= "function" then
+		return nil
+	end
+
+	local okGroup, group = pcall(info.GetActiveSpecGroup)
+	group = okGroup and PublicNumber(group) or nil
+	if not group or group < 1 then return nil end
+
+	local okCfgID, configID = pcall(info.GetCombatConfigIDForSpecGroup, group)
+	configID = okCfgID and PublicNumber(configID) or nil
+	if not configID then return nil end
+
+	-- 天赋页还有未应用的预览改动时点数不代表实际上场配置，交给后面的兜底路径
+	if type(traits.ConfigHasStagedChanges) == "function" then
+		local okStaged, staged = pcall(traits.ConfigHasStagedChanges, configID)
+		if okStaged and staged == true then return nil end
+	end
+
+	local okCfg, config = pcall(traits.GetConfigInfo, configID)
+	if not okCfg or type(config) ~= "table" then return nil end
+	local treeIDs = config.treeIDs
+	if type(treeIDs) ~= "table" then return nil end
+	local treeID = PublicNumber(treeIDs[1])
+	if not treeID then return nil end
+
+	local okDisp, display = pcall(traits.GetGroupDisplayInfoByTreeID, treeID)
+	if not okDisp or type(display) ~= "table" then return nil end
+	local trees, ids = {}, {}
+	for _, item in ipairs(display) do
+		if type(item) == "table" then
+			local gid = PublicNumber(item.groupID)
+			if gid then
+				trees[#trees + 1] = {
+					id    = gid,
+					order = PublicNumber(item.orderIndex) or (#trees + 1),
+					name  = PublicString(item.displayName),
+				}
+				ids[#ids + 1] = gid
+			end
+		end
+	end
+	if #trees < 2 then return nil end
+	table.sort(trees, function(a, b) return a.order < b.order end)
+
+	local okCur, currencies = pcall(traits.GetGroupCurrencyInfo, configID, ids)
+	if not okCur or type(currencies) ~= "table" then return nil end
+	local bestIndex, bestPoints = nil, nil
+	for index, tree in ipairs(trees) do
+		local points = 0
+		for _, entry in ipairs(currencies) do
+			if type(entry) == "table" and PublicNumber(entry.traitNodeGroupID) == tree.id then
+				local currencyInfos = entry.currencyInfos
+				local currency = type(currencyInfos) == "table" and currencyInfos[1] or nil
+				if type(currency) == "table" then
+					points = PublicNumber(currency.spent) or 0
+				end
+				break
+			end
+		end
+		if bestPoints == nil or points > bestPoints then
+			bestIndex, bestPoints = index, points
+		end
+	end
+	if not bestIndex or not bestPoints or bestPoints <= 0 then return nil end
+	return bestIndex, trees[bestIndex].name, bestPoints
+end
+
+-- 检测当前主修天赋系（返回：系序号 1/2/3、系名、投入点数、来源、原生 specID）
+--   1) 无限服 Trait 树实际投入点数（最准）
+--   2) 现代 GetSpecialization / GetSpecializationInfo（通用正式服框架）
+--   3) 经典 GetTalentTabInfo 三系点数（旧客户端兜底）
 local function DetectPrimaryTalentTab()
-	-- 方式1：经典/无限服 3系天赋点数统计（GetTalentTabInfo）
+	local traitTab, traitName, traitPts = DetectTraitTree()
+	if traitTab then return traitTab, traitName, traitPts, "trait" end
+
+	local getSpec = (C_SpecializationInfo and C_SpecializationInfo.GetSpecialization) or GetSpecialization
+	local getSpecInfo = (C_SpecializationInfo and C_SpecializationInfo.GetSpecializationInfo) or GetSpecializationInfo
+	if getSpec then
+		local ok, idx = pcall(getSpec)
+		idx = ok and PublicNumber(idx) or nil
+		if idx and idx >= 1 and idx <= 4 then
+			local specName, specID = nil, nil
+			if getSpecInfo then
+				local ok2, r1, r2, r3, r4, r5 = pcall(getSpecInfo, idx)
+				if ok2 then
+					specID = PublicNumber(r1)
+					-- 标准返回 (specID, name, ...)；部分框架把职责放在第 2 位，这里跳过角色词取真正的系名
+					for _, v in ipairs({ r2, r3, r4, r5 }) do
+						local s = PublicString(v)
+						if s and s ~= "DAMAGER" and s ~= "TANK" and s ~= "HEALER" and s ~= "NONE" then
+							specName = s
+							break
+						end
+					end
+				end
+			end
+			return idx, specName, nil, "spec", specID
+		end
+	end
+
 	if GetTalentTabInfo then
 		local numTabs = (GetNumTalentTabs and GetNumTalentTabs()) or 3
 		local bestTab, bestPts, bestName = nil, 0, nil
@@ -77,30 +224,16 @@ local function DetectPrimaryTalentTab()
 				elseif type(a) == "string" and type(e) == "number" then
 					tabName, pts = a, e
 				end
+				pts = pts and PublicNumber(pts) or nil
 				if pts and pts > bestPts then
 					bestPts = pts
 					bestTab = i
-					bestName = tabName
+					bestName = PublicString(tabName)
 				end
 			end
 		end
 		if bestTab and bestPts > 0 then
-			return bestTab, bestName, bestPts
-		end
-	end
-
-	-- 方式2：C_SpecializationInfo / GetSpecialization（正式服框架 / 无限服专精API）
-	local getSpec = (C_SpecializationInfo and C_SpecializationInfo.GetSpecialization) or GetSpecialization
-	local getSpecInfo = (C_SpecializationInfo and C_SpecializationInfo.GetSpecializationInfo) or GetSpecializationInfo
-	if getSpec then
-		local ok, idx = pcall(getSpec)
-		if ok and type(idx) == "number" and idx >= 1 and idx <= 4 then
-			local specName = nil
-			if getSpecInfo then
-				local ok2, _, name = pcall(getSpecInfo, idx)
-				if ok2 and type(name) == "string" then specName = name end
-			end
-			return idx, specName, nil
+			return bestTab, bestName, bestPts, "tab"
 		end
 	end
 
@@ -122,9 +255,10 @@ local function GetClassProfile()
 	}
 
 	-- 所有职业都记下主天赋系：战/骑/德的「仅坦克」判定要用（泰坦合剂）
-	local mainTab, mainTabName = DetectPrimaryTalentTab()
+	local mainTab, mainTabName, mainTabPts, mainSource, specID = DetectPrimaryTalentTab()
 	profile.tab = mainTab
 	profile.tabName = mainTabName
+	profile.source = mainSource
 	if type(mainTabName) == "string" and mainTabName ~= "" then
 		profile.specName = mainTabName
 	end
@@ -132,25 +266,34 @@ local function GetClassProfile()
 	local hybrid = HYBRID_SPECS[classFile]
 	if hybrid then
 		local tabIdx, tabName = mainTab, mainTabName
-		if tabIdx then
-			local chosen = hybrid[tabIdx]
-			-- 若客户端返回了中文系名（例如恢复/平衡/野性/神圣/元素/增强/暗影），按名字二次校准更保险
-			if type(tabName) == "string" then
-				if tabName:find(L("恢复")) or tabName:find(L("神圣")) or tabName:find(L("戒律")) or tabName:find("Restoration") or tabName:find("Holy") or tabName:find("Discipline") then
-					chosen = { specName = tabName, role = "healer" }
-				elseif tabName:find(L("平衡")) or tabName:find(L("元素")) or tabName:find(L("暗影")) or tabName:find("Balance") or tabName:find("Elemental") or tabName:find("Shadow") then
-					chosen = { specName = tabName, role = "caster" }
-				elseif tabName:find(L("野性")) or tabName:find(L("增强")) or tabName:find("Feral") or tabName:find("Enhancement") then
-					chosen = { specName = tabName, role = "feral" }
-				elseif tabName:find(L("惩戒")) or tabName:find(L("防护")) or tabName:find("Retribution") or tabName:find("Protection") then
-					chosen = { specName = tabName, role = "warrior" }
-				end
+		local chosen = nil
+		-- 1) 原生 specID 精确匹配（正式服/正式服框架，含德鲁伊 4 系守护）
+		if specID then
+			local byID = SPEC_ID_SPEC[specID]
+			if byID and byID.class == classFile then
+				chosen = { specName = byID.specName, role = byID.role }
 			end
-			if chosen then
-				profile.role = chosen.role
-				profile.specName = chosen.specName
-				profile.label = base.label .. "·" .. chosen.specName
+		end
+		-- 2) 按客户端返回的系名校准（平衡/野性战斗/恢复/守护/Elemental/...）
+		if not chosen and type(tabName) == "string" then
+			if tabName:find(L("恢复")) or tabName:find(L("神圣")) or tabName:find(L("戒律")) or tabName:find("Restoration") or tabName:find("Holy") or tabName:find("Discipline") then
+				chosen = { specName = tabName, role = "healer" }
+			elseif tabName:find(L("平衡")) or tabName:find(L("元素")) or tabName:find(L("暗影")) or tabName:find("Balance") or tabName:find("Elemental") or tabName:find("Shadow") then
+				chosen = { specName = tabName, role = "caster" }
+			elseif tabName:find(L("野性")) or tabName:find(L("增强")) or tabName:find(L("守护")) or tabName:find("Feral") or tabName:find("Enhancement") or tabName:find("Guardian") then
+				chosen = { specName = tabName, role = "feral" }
+			elseif tabName:find(L("惩戒")) or tabName:find(L("防护")) or tabName:find("Retribution") or tabName:find("Protection") then
+				chosen = { specName = tabName, role = "warrior" }
 			end
+		end
+		-- 3) 天赋系序号兜底
+		if not chosen and tabIdx then
+			chosen = hybrid[tabIdx]
+		end
+		if chosen then
+			profile.role = chosen.role
+			profile.specName = chosen.specName
+			profile.label = base.label .. "·" .. chosen.specName
 		end
 	end
 
@@ -171,6 +314,15 @@ local function IsTankProfile(profile, classFile)
 	if classFile == "PALADIN" then return profile.tab == 2 end   -- 神圣/防护/惩戒
 	if classFile == "DRUID"   then return profile.tab == 2 end   -- 平衡/野性（熊）/恢复
 	return false
+end
+
+-- 给 /tcd diag 输出当前职业/天赋识别结果（via = trait / spec / tab）
+function Prep.GetProfileDebug()
+	local ok, profile, classFile = pcall(GetClassProfile)
+	if not ok or type(profile) ~= "table" then return "unknown" end
+	return string.format("%s (class=%s, tab=%s, name=%s, role=%s, via=%s)",
+		tostring(profile.label), tostring(classFile), tostring(profile.tab),
+		tostring(profile.specName), tostring(profile.role), tostring(profile.source))
 end
 
 -- ===================== Auctionator 价格与一键搜索桥接 =====================

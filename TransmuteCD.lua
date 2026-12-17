@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
 local L = ns.L or function(s) return s end
 
-local ADDON_VERSION = "2.6.4" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+local ADDON_VERSION = "2.6.5" -- 与 TransmuteCD.toc 的 ## Version 保持一致
 ns.version = ADDON_VERSION
 
 -- ===================== 诊断日志 =====================
@@ -339,6 +339,7 @@ local function GetSettings()
 	if s.soundEnabled == nil then s.soundEnabled = true end
 	if s.showAlts == nil then s.showAlts = false end
 	if s.minimapButton == nil then s.minimapButton = true end
+	if s.showOnLogin == nil then s.showOnLogin = true end
 	return s
 end
 
@@ -2127,6 +2128,11 @@ local function CreateStatusFrame()
 		end
 	end)
 
+	-- 上线 / 重载时是否默认打开主面板（可在 ESC → 插件 → TransmuteCD 里关掉）
+	if GetSettings().showOnLogin == false then
+		f:Hide()
+	end
+
 	return f
 end
 
@@ -2740,6 +2746,10 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 		print("  Version = " .. ADDON_VERSION .. "  locale = " .. tostring(ns.locale))
 		print(L("  当前角色: ") .. tostring(GetCharKey()) .. L("  专业检测=") .. tostring(skillsDetected))
 		print(L("  专业列表: ") .. (#lastProfNames > 0 and table.concat(lastProfNames, ", ") or L("无")))
+		if ns.PrepAdvisor and ns.PrepAdvisor.GetProfileDebug then
+			local ok, info = pcall(ns.PrepAdvisor.GetProfileDebug)
+			print(L("  职业/专精: ") .. (ok and tostring(info) or L("读取失败")))
+		end
 		local failed = ns.failedEvents or {}
 		print(L("  事件注册失败: ") .. (#failed > 0 and table.concat(failed, ", ") or L("无")))
 		print("  GetTime() = " .. tostring(GetTime and GetTime()) .. "  time() = " .. tostring(time()))
@@ -2932,7 +2942,7 @@ end
 local function CreateOptionsPanel()
 	if optionsPanel then return optionsPanel end
 	local p = CreateFrame("Frame", "TransmuteCDOptionsPanel", UIParent)
-	p:SetSize(560, 340)
+	p:SetSize(560, 380)
 	p:Hide()
 	p.name = "TransmuteCD"
 	optionsPanel = p
@@ -2972,7 +2982,12 @@ local function CreateOptionsPanel()
 		RefreshOptionsPanel()
 	end)
 
-	p.soundChk = CreateOptionCheck(p, -150, L("报警音效（冷却前 2 分钟 + 就绪）"), function(on)
+	p.showOnLoginChk = CreateOptionCheck(p, -150, L("上线 / 重载时自动打开主面板"), function(on)
+		GetSettings().showOnLogin = on
+		RefreshOptionsPanel()
+	end)
+
+	p.soundChk = CreateOptionCheck(p, -180, L("报警音效（冷却前 2 分钟 + 就绪）"), function(on)
 		GetSettings().soundEnabled = on
 		RefreshOptionsPanel()
 	end)
@@ -2984,7 +2999,7 @@ local function CreateOptionsPanel()
 		txt = { 0.84, 1.0, 0.90 },
 		fontSize = 11,
 	})
-	syncBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -188)
+	syncBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -218)
 	syncBtn.tooltipText = L("重新从游戏 API 读取当前角色正在冷却中的转化 / 研究")
 	syncBtn:SetScript("OnClick", function()
 		pcall(UpdatePlayerSkills)
@@ -3016,7 +3031,7 @@ local function CreateOptionsPanel()
 	end)
 
 	local tip = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	tip:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -232)
+	tip:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -262)
 	tip:SetWidth(500)
 	tip:SetJustifyH("LEFT")
 	tip:SetTextColor(0.58, 0.62, 0.70)
@@ -3039,6 +3054,7 @@ RefreshOptionsPanel = function()
 		p.frameBtn.label:SetText((TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown()) and L("隐藏主面板") or L("显示主面板"))
 	end
 	SetCheckState(p.minimapChk, s.minimapButton ~= false)
+	SetCheckState(p.showOnLoginChk, s.showOnLogin ~= false)
 	SetCheckState(p.soundChk, s.soundEnabled)
 end
 
