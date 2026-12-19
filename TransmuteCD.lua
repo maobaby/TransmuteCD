@@ -1,6 +1,6 @@
 --[[
-	TransmuteCD - 奥金锭 / 精炼石中盐 / 潜心研究 冷却CD监控插件
-	支持多角色独立记录、提前2分钟弹窗+声音报警、精美暗金UI面板
+	TransmuteCD - 转换冷却监控 / 战斗中缺增益报警 / 出门备品 & 团本必备
+	多角色独立记录、提前2分钟弹窗+声音报警、精美暗金UI面板
 	适配 无限服 (WoW Forever, 正式服框架 build 16001) 及 Retail
 ]]
 
@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
 local L = ns.L or function(s) return s end
 
-local ADDON_VERSION = "2.6.5" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+local ADDON_VERSION = "2.7.6" -- 与 TransmuteCD.toc 的 ## Version 保持一致
 ns.version = ADDON_VERSION
 
 -- ===================== 诊断日志 =====================
@@ -340,6 +340,12 @@ local function GetSettings()
 	if s.showAlts == nil then s.showAlts = false end
 	if s.minimapButton == nil then s.minimapButton = true end
 	if s.showOnLogin == nil then s.showOnLogin = true end
+	-- 2.7.1 起「战斗中缺增益报警」默认关闭：旧版默认开启的存档一次性改为关闭，之后以用户手动开关为准
+	if s.buffAlertDefaultOff ~= true then
+		s.buffAlertDefaultOff = true
+		s.buffAlertEnabled = false
+	end
+	if s.buffAlertEnabled == nil then s.buffAlertEnabled = false end
 	return s
 end
 
@@ -581,9 +587,20 @@ end
 -- ===================== 专业与技能检测 =====================
 local function IsSpellLearned(spellID)
 	if not spellID then return false end
-	if C_SpellBook and C_SpellBook.IsSpellKnown then
-		local ok, known = pcall(C_SpellBook.IsSpellKnown, spellID)
-		if ok and known then return true end
+	if C_SpellBook then
+		if type(C_SpellBook.IsSpellKnown) == "function" then
+			local ok, known = pcall(C_SpellBook.IsSpellKnown, spellID)
+			if ok and known then return true end
+		end
+		if type(C_SpellBook.IsSpellInSpellBook) == "function" then
+			local ok, known = pcall(C_SpellBook.IsSpellInSpellBook, spellID,
+				(Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Player) or 0, false)
+			if ok and known then return true end
+		end
+		if type(C_SpellBook.IsSpellKnownOrInSpellBook) == "function" then
+			local ok, known = pcall(C_SpellBook.IsSpellKnownOrInSpellBook, spellID)
+			if ok and known then return true end
+		end
 	end
 	if IsPlayerSpell then
 		local ok, known = pcall(IsPlayerSpell, spellID)
@@ -1056,9 +1073,9 @@ local function OnChatMessage(self, event, ...)
 	end
 end
 
--- 注意：不注册 COMBAT_LOG_EVENT_UNFILTERED。部分客户端/拦截类插件会把该事件判成受保护，
--- 即使 pcall 包住也会在聊天栏打印 ADDON_ACTION_FORBIDDEN；施法记录由 CHAT_MSG_SYSTEM 与
--- UNIT_SPELLCAST_SUCCEEDED 两条通路覆盖。
+-- 注：COMBAT_LOG_EVENT_UNFILTERED 在 2.6.1 曾因个别客户端判成受保护而移除；
+-- 2.7.6 起仅用于战斗缺增益报警的影子状态更新，并且走 SafeRegister（注册失败只记入
+-- failedEvents 不影响加载），另外施法成功还有 UNIT_SPELLCAST_SUCCEEDED 兜底。
 
 -- ===================== 声音与屏幕提示 =====================
 -- 不用 UIErrorsFrame / RaidNotice_AddMessage(RaidWarningFrame)：这两个是暴雪受保护 UI，
@@ -1603,12 +1620,796 @@ local function CheckAmmoAlert()
 	print(string.format(L("|cffffaa2b[出门备品]|r 弹药仅剩 %d 发（低于 %d 发），打本前记得补！"), cnt, AMMO_WARN_BELOW))
 end
 
+-- ===================== 战斗中缺失增益报警（光环 / 怒吼 / 毒药等） =====================
+-- 只做一件事：战斗中发现自己该保持的关键增益没了就报警；有增益或不在战斗时一律安静。
+-- 法术 ID 以本服客户端（Forever 1.60.1）职业数据为准，涵盖各等级段与团队版。
+local BUFF_ALERT_REPEAT = 15 -- 同一增益持续缺失时，每隔多少秒再次提醒
+
+-- 圣骑士按天赋要求对应光环：防护→虔诚、神圣(奶)→专注、惩戒→惩戒；未分配天赋时三者任一即可
+local PALADIN_AURA_SETS = {
+	prot = { label = L("虔诚光环"), ids = { 465, 10290, 643, 10291, 1032, 10292, 10293 } },
+	holy = { label = L("专注光环"), ids = { 19746 } },
+	ret  = { label = L("惩戒光环"), ids = { 7294, 10298, 10299, 10300, 10301 } },
+}
+for _, set in pairs(PALADIN_AURA_SETS) do
+	set._idSet = {}
+	for _, id in ipairs(set.ids) do set._idSet[id] = true end
+end
+local PALADIN_ANY_AURA = { label = L("光环（虔诚/专注/惩戒任一）"), ids = {}, _idSet = {} }
+for _, role in ipairs({ "prot", "holy", "ret" }) do
+	local set = PALADIN_AURA_SETS[role]
+	for _, id in ipairs(set.ids) do
+		PALADIN_ANY_AURA.ids[#PALADIN_ANY_AURA.ids + 1] = id
+		PALADIN_ANY_AURA._idSet[id] = true
+	end
+end
+
+local COMBAT_BUFF_RULES = {
+	-- 猎人：雄鹰守护（10 级学会）
+	{ key = "hunter_aspect", order = 1, class = "HUNTER", label = L("雄鹰守护"), minLevel = 10, requireKnown = true,
+	  ids = { 13165, 14318, 14319, 14320, 14321, 14322, 25296 } },
+	{ key = "hunter_trueshot", order = 2, class = "HUNTER", label = L("强击光环"),
+	  ids = { 1299346, 1299348, 19506, 20905, 20906 }, requireKnown = true },
+	{ key = "rogue_poison", order = 3, class = "ROGUE", label = L("毒药"), minLevel = 20, custom = "poison", ids = {} },
+	{ key = "warrior_bshout", order = 4, class = "WARRIOR", label = L("战斗怒吼"), minLevel = 1,
+	  ids = { 6673, 5242, 6192, 11549, 11550, 11551, 25289, 9128, 24438, 25101, 26043, 26099, 27578 } },
+	-- 圣骑士：光环按当前天赋（见 PALADIN_AURA_SETS），祝福为自加的任何祝福
+	{ key = "paladin_aura", order = 5, class = "PALADIN", label = L("光环（按天赋）"), minLevel = 1,
+	  custom = "paladin_aura", ids = {} },
+	{ key = "paladin_blessing", order = 6, class = "PALADIN", label = L("祝福"), minLevel = 4, requireKnown = true,
+	  multi = true, -- 身上可同时挂多种祝福；战斗日志里删掉一种不能断定全没了
+	  ids = { 19740, 19834, 19835, 19836, 19837, 19838, 25291, 25782, 25916,
+	          19742, 19850, 19852, 19853, 19854, 25290, 25894, 25918,
+	          20217, 1213408, 25898,
+	          19977, 19978, 19979, 25890,
+	          1038, 25895, 20911, 25899 } },
+	{ key = "priest_fortitude", order = 7, class = "PRIEST", label = L("真言术：韧"), minLevel = 1,
+	  ids = { 1243, 1244, 1245, 2791, 10937, 10938, 10939, 10940, 13864, 23947, 23948,
+	          21562, 21564, 450086 } },
+	{ key = "priest_innerfire", order = 8, class = "PRIEST", label = L("心灵之火"), minLevel = 12,
+	  ids = { 588, 7128, 602, 1006, 10951, 10952 } },
+	{ key = "mage_armor", order = 9, class = "MAGE", label = L("冰甲/法师护甲"), minLevel = 1,
+	  ids = { 168, 7300, 7301, 7302, 7320, 10219, 10220, 6117, 22782, 22783 } },
+	{ key = "mage_ai", order = 10, class = "MAGE", label = L("奥术智慧"), minLevel = 1,
+	  ids = { 1459, 1460, 1461, 10156, 10157, 13326, 16876, 364161, 23028 } },
+	{ key = "warlock_armor", order = 11, class = "WARLOCK", label = L("魔甲术"), minLevel = 1,
+	  ids = { 687, 696, 706, 1086, 11733, 11734, 11735 } },
+	{ key = "shaman_shield", order = 12, class = "SHAMAN", label = L("闪电之盾/水之护盾"), minLevel = 8,
+	  ids = { 324, 325, 905, 945, 8134, 10431, 10432, 408510 } },
+	{ key = "druid_motw", order = 13, class = "DRUID", label = L("野性印记"), minLevel = 1,
+	  ids = { 1126, 5232, 5234, 6756, 8907, 9884, 9885, 21849, 21850, 5286, 5287, 8908,
+	          16878, 24752, 364163, 1291335, 1310503 } },
+}
+for _, rule in ipairs(COMBAT_BUFF_RULES) do
+	rule._idSet = {}
+	for _, id in ipairs(rule.ids or {}) do rule._idSet[id] = true end
+end
+
+-- 法术 ID → 规则列表（供战斗日志事件精确更新「影子状态」；毒药是武器附魔，不走光环事件）
+local BUFF_RULE_IDS = {}
+do
+	local function MapId(id, rule)
+		local list = BUFF_RULE_IDS[id]
+		if not list then list = {}; BUFF_RULE_IDS[id] = list end
+		list[#list + 1] = rule
+	end
+	for _, rule in ipairs(COMBAT_BUFF_RULES) do
+		if rule.custom == "paladin_aura" then
+			for _, id in ipairs(PALADIN_ANY_AURA.ids) do MapId(id, rule) end
+		elseif rule.custom == nil then
+			for _, id in ipairs(rule.ids or {}) do MapId(id, rule) end
+		end
+	end
+end
+
+local function GetSpellNameSafe(spellID)
+	if not spellID then return nil end
+	if C_Spell and type(C_Spell.GetSpellName) == "function" then
+		local ok, n = pcall(C_Spell.GetSpellName, spellID)
+		if ok and not IsSecretValue(n) and type(n) == "string" and n ~= "" then return n end
+	end
+	if C_Spell and type(C_Spell.GetSpellInfo) == "function" then
+		local ok, info = pcall(C_Spell.GetSpellInfo, spellID)
+		if ok and type(info) == "table" and not IsSecretValue(info) then
+			local n = info.name
+			if not IsSecretValue(n) and type(n) == "string" and n ~= "" then return n end
+		end
+	end
+	if type(GetSpellInfo) == "function" then
+		local ok, n = pcall(GetSpellInfo, spellID)
+		if ok and not IsSecretValue(n) and type(n) == "string" and n ~= "" then return n end
+	end
+	return nil
+end
+
+local function GetRuleAuraNames(set)
+	if set._auraNames and next(set._auraNames) ~= nil then return set._auraNames end
+	local names = set._auraNames or {}
+	for _, id in ipairs(set.ids or {}) do
+		local n = GetSpellNameSafe(id)
+		if n then names[n] = true end
+	end
+	set._auraNames = names
+	return names
+end
+
+-- 该组法术的本地化名称列表（同名各等级只查一次，按名称查找可覆盖所有等级与重映射变体）
+local function GetAuraNameList(set)
+	if set._nameList and #set._nameList > 0 then return set._nameList end
+	local list, seen = {}, {}
+	for _, id in ipairs(set.ids or {}) do
+		local n = GetSpellNameSafe(id)
+		if n and not seen[n] then
+			seen[n] = true
+			list[#list + 1] = n
+		end
+	end
+	if #list > 0 then set._nameList = list end
+	return list
+end
+
+local IsPlayerInCombatSafe
+
+-- 光环数据此刻是否被客户端隐藏（战斗中 / 受限内容里会启用机密值机制：
+-- 查不到很可能只是被隐藏，不代表真的没有）
+local function IsAuraDataRestricted()
+	local S = C_Secrets
+	if type(S) == "table" and type(S.ShouldAurasBeSecret) == "function" then
+		local ok, v = pcall(S.ShouldAurasBeSecret)
+		if ok then
+			if IsSecretValue(v) then return true end
+			return v == true
+		end
+	end
+	if type(C_UnitAuras) == "table" and type(C_UnitAuras.GetAuraDataByIndex) == "function" then
+		local ok = pcall(C_UnitAuras.GetAuraDataByIndex, "player", 1, "HELPFUL")
+		if not ok then return true end
+	end
+	return false
+end
+
+-- 「三路都查不到」能不能判定为缺失：
+-- 战斗中客户端会隐藏光环（查不到 ≠ 没有），一律不直接判缺失；受限但非战斗时，
+-- 仅当该组每个法术此刻都明确非机密（ShouldSpellAuraBeSecret == false）空结果才可信
+local function CanTrustAuraMiss(set)
+	if IsPlayerInCombatSafe then
+		local ok, inCombat = pcall(IsPlayerInCombatSafe)
+		if ok and inCombat then return false end
+	end
+	if not IsAuraDataRestricted() then return true end
+	local S = C_Secrets
+	if type(S) == "table" and type(S.ShouldSpellAuraBeSecret) == "function" then
+		local ids = set.ids or {}
+		if #ids == 0 then return false end
+		for i = 1, #ids do
+			local ok, secret = pcall(S.ShouldSpellAuraBeSecret, ids[i])
+			if not ok or IsSecretValue(secret) or secret ~= false then return false end
+		end
+		return true
+	end
+	return false
+end
+
+-- 按本地化法术名查询：true 有 / false 明确没有 / nil 查询失败或读不到
+local function ProbeAuraByNames(set)
+	if not (C_UnitAuras and type(C_UnitAuras.GetAuraDataBySpellName) == "function") then return nil end
+	local names = GetAuraNameList(set)
+	if #names == 0 then return nil end
+	local failed = false
+	for i = 1, #names do
+		local ok, aura = pcall(C_UnitAuras.GetAuraDataBySpellName, "player", names[i], "HELPFUL")
+		if not ok or IsSecretValue(aura) then
+			failed = true
+		elseif aura then
+			return true
+		end
+	end
+	if failed then return nil end
+	return false
+end
+
+-- 按法术 ID 逐个查询：true 有 / false 明确没有 / nil 查询失败或读不到
+local function ProbeAuraByIDs(set)
+	if not (C_UnitAuras and type(C_UnitAuras.GetPlayerAuraBySpellID) == "function") then return nil end
+	local ids = set.ids or {}
+	if #ids == 0 then return nil end
+	local failed = false
+	for i = 1, #ids do
+		local ok, aura = pcall(C_UnitAuras.GetPlayerAuraBySpellID, ids[i])
+		if not ok or IsSecretValue(aura) then
+			failed = true
+		elseif aura then
+			return true
+		end
+	end
+	if failed then return nil end
+	return false
+end
+
+-- 兜底：逐条扫玩家增益，比对 spellId 与本地化名称：true 找到 / false 扫完没有 / nil 读不到
+local function ProbeAuraByIndex(set)
+	local idSet = set._idSet
+	local getData = C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
+	local useIndex = type(getData) == "function"
+	local useLegacy = (not useIndex) and type(UnitAura) == "function"
+	if not (useIndex or useLegacy) then return nil end
+	local names
+	for i = 1, 255 do
+		local name, spellID
+		if useIndex then
+			local ok, data = pcall(getData, "player", i, "HELPFUL")
+			if not ok or IsSecretValue(data) then return nil end
+			if not data then break end
+			name, spellID = data.name, data.spellId
+		else
+			local ok, aName, _, _, _, _, _, _, _, _, aSpellID = pcall(UnitAura, "player", i, "HELPFUL")
+			if not ok then return nil end
+			if not aName then break end
+			name, spellID = aName, aSpellID
+		end
+		if not IsSecretValue(spellID) and spellID and idSet and idSet[spellID] then return true end
+		if not IsSecretValue(name) and type(name) == "string" and name ~= "" then
+			names = names or GetRuleAuraNames(set)
+			if names[name] then return true end
+		end
+	end
+	return false
+end
+
+-- 玩家身上是否有该组（规则或圣骑士光环组）任一法术的增益：
+-- true 有 / false 确认没有 / nil 读不到或空结果不可信（按未知处理，绝不误报）
+local function HasAnyPlayerAura(set)
+	if not set then return nil end
+	local byName = ProbeAuraByNames(set)
+	if byName == true then return true end
+	local byID = ProbeAuraByIDs(set)
+	if byID == true then return true end
+	local byIndex = ProbeAuraByIndex(set)
+	if byIndex == true then return true end
+	-- 任一路读到有都算有；三路都没有结果（都读不到）→ 未知
+	if byName == false or byID == false or byIndex == false then
+		-- 查到空：战斗中/受限时可能只是被客户端隐藏了，必须确认此刻空结果可信才算缺失
+		if CanTrustAuraMiss(set) then return false end
+	end
+	return nil
+end
+
+local spellbookKnownSet = {}
+local function IsRuleKnownByPlayer(rule)
+	for _, id in ipairs(rule.ids or {}) do
+		if IsSpellLearned(id) or spellbookKnownSet[id] then return true end
+	end
+	return false
+end
+
+-- 战斗外缓存「该规则是否已学会」与法术名，战斗内只读缓存，避免战斗 API 受限导致误判为未学/未知
+local combatBuffKnownCache = {}
+
+-- 扫描法术书里已会的法术 ID（老接口 IsSpellKnown 对天赋给的光环可能查不到时兜底）
+local function RefreshSpellbookKnownSet()
+	wipe(spellbookKnownSet)
+	local book = C_SpellBook
+	if type(book) ~= "table" or type(book.GetSpellBookItemType) ~= "function"
+		or type(book.GetNumSpellBookSkillLines) ~= "function"
+		or type(book.GetSpellBookSkillLineInfo) ~= "function" then
+		return
+	end
+	local bank = (Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Player) or 0
+	local okLines, numLines = pcall(book.GetNumSpellBookSkillLines)
+	if not okLines or type(numLines) ~= "number" then return end
+	for line = 1, numLines do
+		local okLine, info = pcall(book.GetSpellBookSkillLineInfo, line)
+		if okLine and type(info) == "table" then
+			local offset = info.itemIndexOffset or 0
+			local count = info.numSpellBookItems or 0
+			for slot = offset + 1, offset + count do
+				local okItem, kind, actionID, sid = pcall(book.GetSpellBookItemType, slot, bank)
+				if okItem and not IsSecretValue(kind) then
+					if not IsSecretValue(sid) and type(sid) == "number" then spellbookKnownSet[sid] = true end
+					if not IsSecretValue(actionID) and type(actionID) == "number" then spellbookKnownSet[actionID] = true end
+				end
+			end
+		end
+	end
+end
+
+local function RefreshCombatBuffCaches()
+	if IsPlayerInCombatSafe and IsPlayerInCombatSafe() then return end
+	pcall(RefreshSpellbookKnownSet)
+	for _, rule in ipairs(COMBAT_BUFF_RULES) do
+		if rule.requireKnown then
+			combatBuffKnownCache[rule.key] = IsRuleKnownByPlayer(rule)
+		end
+		if rule.custom == "paladin_aura" then
+			GetAuraNameList(PALADIN_ANY_AURA)
+		elseif rule.custom ~= "poison" then
+			GetAuraNameList(rule)
+		end
+	end
+	for _, role in ipairs({ "prot", "holy", "ret" }) do
+		GetAuraNameList(PALADIN_AURA_SETS[role])
+	end
+end
+
+local function IsRuleKnownEffective(rule)
+	if not rule.requireKnown then return true end
+	if IsRuleKnownByPlayer(rule) then return true end
+	return combatBuffKnownCache[rule.key] == true
+end
+
+local function PaladinRoleFromTab(tab, tabName)
+	-- 经典三系天赋页顺序：1 神圣 / 2 防护 / 3 惩戒
+	if tab == 1 then return "holy" end
+	if tab == 2 then return "prot" end
+	if tab == 3 then return "ret" end
+	if type(tabName) == "string" and tabName ~= "" then
+		if tabName:find(L("防护")) or tabName:find("Protection") then return "prot" end
+		if tabName:find(L("惩戒")) or tabName:find("Retribution") then return "ret" end
+		if tabName:find(L("神圣")) or tabName:find("Holy") then return "holy" end
+	end
+	return nil
+end
+
+-- 圣骑士当前主修天赋（复用 PrepAdvisor 的 Trait 树点数检测）：prot 防护 / holy 神圣 / ret 惩戒；nil=未分配或读不到
+local function GetPaladinSpecRole()
+	local tab, tabName, pts, source
+	local prep = ns.PrepAdvisor
+	if prep and type(prep.GetPrimaryTalentTab) == "function" then
+		local ok, a, b, c, d = pcall(prep.GetPrimaryTalentTab)
+		if ok then tab, tabName, pts, source = a, b, c, d end
+	end
+	-- 只采信天赋树实际投入点数（trait）或经典天赋页（tab）的结果；
+	-- 原生 GetSpecialization 只反映职业级专精、切树不变，不能用来判定主修天赋
+	if source == "trait" or source == "tab" then
+		return PaladinRoleFromTab(tab, tabName)
+	end
+	return nil
+end
+
+local function GetPaladinAuraSet()
+	local role = GetPaladinSpecRole()
+	local set = role and PALADIN_AURA_SETS[role] or nil
+	-- 对应光环还没学会（例如未到 22 级的神圣骑学不了专注光环）时不做硬性要求，任一光环即可
+	if set and IsRuleKnownByPlayer(set) then return set end
+	return PALADIN_ANY_AURA
+end
+
+local function GetCombatBuffRuleLabel(rule)
+	if rule and rule.custom == "paladin_aura" then
+		return GetPaladinAuraSet().label
+	end
+	return rule and rule.label
+end
+
+-- 武器附魔 / 毒药（Buff 槽位）检测
+local function GetWeaponInfoInstantSubclass(itemID)
+	if not itemID or not (C_Item and type(C_Item.GetItemInfoInstant) == "function") then return nil end
+	local ok, _, _, _, _, _, _, subClass = pcall(C_Item.GetItemInfoInstant, itemID)
+	if ok and not IsSecretValue(subClass) and type(subClass) == "number" then return subClass end
+	return nil
+end
+
+local function IsWeaponSlotApplicable(slot)
+	local cat
+	if type(GetWeaponCategory) == "function" then
+		local ok, v = pcall(GetWeaponCategory, slot)
+		if ok and not IsSecretValue(v) and type(v) == "string" and v ~= "" then cat = v end
+	end
+	local itemID
+	if type(GetInventoryItemID) == "function" then
+		local ok, id = pcall(GetInventoryItemID, "player", slot)
+		if ok and not IsSecretValue(id) and type(id) == "number" and id > 0 then itemID = id end
+	end
+	if cat then
+		if cat == "RANGED" or cat == "NONE" then return false end
+		-- 鱼竿不是战斗武器（物品子类型 20 = Fishing Pole）
+		if itemID and GetWeaponInfoInstantSubclass(itemID) == 20 then return false end
+		return true
+	end
+	-- 没有 GetWeaponCategory 的客户端：有装备就视为适用
+	if itemID then return true end
+	if type(GetInventoryItemLink) == "function" then
+		local ok, link = pcall(GetInventoryItemLink, "player", slot)
+		if ok and not IsSecretValue(link) and link ~= nil then return true end
+	end
+	return false
+end
+
+-- 返回 true=该手已涂毒 / false=没涂 / nil=读不到（按已涂处理，避免误报）
+local function WeaponHasImbue(slot)
+	local enumWS, enumEnchant = Enum and Enum.WeaponSlot, Enum and Enum.ItemEnchantType
+	if C_Item and type(C_Item.GetWeaponEnchantInfo) == "function" and enumWS and enumEnchant
+		and enumEnchant.Imbue and enumWS.MainHand and enumWS.OffHand then
+		local ws = (slot == 16) and enumWS.MainHand or enumWS.OffHand
+		local ok, list = pcall(C_Item.GetWeaponEnchantInfo, ws)
+		if not ok or IsSecretValue(list) then return nil end
+		if type(list) == "table" then
+			local unknown = false
+			for i = 1, #list do
+				local e = list[i]
+				if type(e) ~= "table" or IsSecretValue(e) then
+					unknown = true
+				else
+					local has, kind, left = e.hasEnchant, e.enchantType, e.timeLeft
+					if IsSecretValue(has) or IsSecretValue(kind) or IsSecretValue(left) then
+						unknown = true
+					elseif has and left and left > 0 and kind == enumEnchant.Imbue then
+						return true
+					end
+				end
+			end
+			if unknown then return nil end
+			return false
+		end
+		if list ~= nil then return nil end
+		-- list == nil：回退旧接口
+	end
+	-- 旧接口兜底：只能判断有没有临时附魔，分不出毒药和磨刀石（有就先算有）
+	if type(GetWeaponEnchantInfo) == "function" then
+		local ok, hasMH, mhLeft, _, _, hasOH, ohLeft = pcall(GetWeaponEnchantInfo)
+		if not ok then return nil end
+		local has, left
+		if slot == 16 then has, left = hasMH, mhLeft else has, left = hasOH, ohLeft end
+		if IsSecretValue(has) or IsSecretValue(left) then return nil end
+		if not has or has == 0 or has == false then return false end
+		if left == nil then return true end
+		return (left > 0) and true or false
+	end
+	return nil
+end
+
+-- 战斗中客户端会隐藏光环数据（查不到 ≠ 没有，见 CanTrustAuraMiss），所以维护一份「影子状态」：
+-- 战斗外按实时读数刷新；战斗中靠战斗日志的光环事件更新。没有可信实时读数时以影子为准，
+-- 这样既不会把「明明有」误报成缺失，补上 / 掉了也都能及时跟上。
+local combatBuffShadow = {}    -- rule.key -> true 有 / false 没有 / nil 不知道
+local combatBuffShadowIds = {} -- rule.key -> { [spellID] = true } 当前认定的光环法术
+
+-- 规则状态：present 有 / missing 缺 / inapplicable 不适用（没学或等级不够）/ unknown 读不到
+local function EvaluateCombatBuffRule(rule, classFile, level)
+	if not rule or rule.class ~= classFile then return "inapplicable" end
+	if rule.minLevel and level < rule.minLevel then return "inapplicable" end
+	if rule.custom == "poison" then
+		local applicable, anyMissing, anyPresent = false, false, false
+		for _, slot in ipairs({ 16, 17 }) do
+			if IsWeaponSlotApplicable(slot) then
+				applicable = true
+				local state = WeaponHasImbue(slot)
+				if state == false then anyMissing = true
+				elseif state == true then anyPresent = true end
+			end
+		end
+		if not applicable then return "inapplicable" end
+		if anyMissing then return "missing" end
+		if anyPresent then return "present" end
+		return "unknown"
+	end
+	local has
+	if rule.custom == "paladin_aura" then
+		has = HasAnyPlayerAura(GetPaladinAuraSet())
+	else
+		has = HasAnyPlayerAura(rule)
+	end
+	if has == true then
+		combatBuffShadow[rule.key] = true
+		return "present"
+	end
+	if rule.requireKnown and not IsRuleKnownEffective(rule) then return "inapplicable" end
+	if has == false then
+		combatBuffShadow[rule.key] = false
+		return "missing"
+	end
+	-- 实时读数不可信（战斗中 / 受限时查不到）：退回影子状态，没有记录就当未知，绝不误报
+	local shadow = combatBuffShadow[rule.key]
+	if shadow == true then return "present" end
+	if shadow == false then return "missing" end
+	return "unknown"
+end
+
+IsPlayerInCombatSafe = function()
+	if type(UnitAffectingCombat) == "function" then
+		local ok, v = pcall(UnitAffectingCombat, "player")
+		if ok and not IsSecretValue(v) and type(v) == "boolean" then return v end
+	end
+	if type(InCombatLockdown) == "function" then
+		local ok, v = pcall(InCombatLockdown)
+		if ok and not IsSecretValue(v) and type(v) == "boolean" then return v end
+	end
+	return false
+end
+
+local function IsPlayerDeadSafe()
+	if type(UnitIsDeadOrGhost) == "function" then
+		local ok, v = pcall(UnitIsDeadOrGhost, "player")
+		if ok and not IsSecretValue(v) then return v == true end
+	end
+	return false
+end
+
+local function GetPlayerClassLevelSafe()
+	local classFile, level = nil, 0
+	if type(UnitClass) == "function" then
+		local ok, _, cls = pcall(UnitClass, "player")
+		if ok and not IsSecretValue(cls) and type(cls) == "string" then classFile = cls end
+	end
+	if type(UnitLevel) == "function" then
+		local ok, lv = pcall(UnitLevel, "player")
+		if ok and not IsSecretValue(lv) and type(lv) == "number" then level = lv end
+	end
+	return classFile, level
+end
+
+-- 战斗外（实时读数可信）刷新影子状态：顺带记下每条规则当前对应的具体光环 ID，
+-- 同时挂多个的规则（如祝福）战斗中靠它判断是否还剩别的
+local function RefreshCombatBuffShadowFromLive(classFile, level)
+	if not classFile or IsAuraDataRestricted() then return end
+	local foundIds = {}
+	local getData = C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
+	if type(getData) == "function" then
+		for i = 1, 255 do
+			local ok, data = pcall(getData, "player", i, "HELPFUL")
+			if not ok or IsSecretValue(data) then return end
+			if not data then break end
+			local sid = data.spellId
+			if not IsSecretValue(sid) and type(sid) == "number" and BUFF_RULE_IDS[sid] then
+				local rules = BUFF_RULE_IDS[sid]
+				for j = 1, #rules do
+					local key = rules[j].key
+					local set = foundIds[key]
+					if not set then set = {}; foundIds[key] = set end
+					set[sid] = true
+				end
+			end
+		end
+	end
+	for _, rule in ipairs(COMBAT_BUFF_RULES) do
+		if rule.custom ~= "poison" and rule.class == classFile then
+			local state = EvaluateCombatBuffRule(rule, classFile, level)
+			if state == "present" then
+				combatBuffShadow[rule.key] = true
+				combatBuffShadowIds[rule.key] = foundIds[rule.key] or {}
+			elseif state == "missing" then
+				combatBuffShadow[rule.key] = false
+				combatBuffShadowIds[rule.key] = {}
+			else
+				combatBuffShadow[rule.key] = nil
+				combatBuffShadowIds[rule.key] = {}
+			end
+		end
+	end
+end
+
+-- 战斗日志事件更新影子状态：战斗中客户端会隐藏光环查询，但光环获得/消失的事件仍可读
+local playerGUIDCache
+local function GetPlayerGUIDCached()
+	if playerGUIDCache == nil and type(UnitGUID) == "function" then
+		local ok, g = pcall(UnitGUID, "player")
+		if ok and not IsSecretValue(g) and type(g) == "string" then playerGUIDCache = g end
+	end
+	return playerGUIDCache
+end
+
+local function HandleCombatBuffAuraEvent(apply, spellID)
+	if type(spellID) ~= "number" then return end
+	local rules = BUFF_RULE_IDS[spellID]
+	if not rules then return end
+	for i = 1, #rules do
+		local rule = rules[i]
+		local effect = apply
+		if rule.custom == "paladin_aura" then
+			-- 圣骑士只认当前天赋要求的那组光环：补了别的光环不算满足，掉了别的也不影响
+			local set = GetPaladinAuraSet()
+			if not (set and set._idSet and set._idSet[spellID]) then effect = nil end
+		end
+		if effect == true then
+			local ids = combatBuffShadowIds[rule.key]
+			if not ids then ids = {}; combatBuffShadowIds[rule.key] = ids end
+			ids[spellID] = true
+			combatBuffShadow[rule.key] = true
+		elseif effect == false then
+			local ids = combatBuffShadowIds[rule.key]
+			if not ids then ids = {}; combatBuffShadowIds[rule.key] = ids end
+			local had = ids[spellID] ~= nil
+			ids[spellID] = nil
+			if next(ids) ~= nil then
+				combatBuffShadow[rule.key] = true
+			elseif rule.multi and not had and combatBuffShadow[rule.key] == true then
+				-- 可同时挂多个的规则：战斗外只记了「有」没记具体哪几个，删掉一个不能断定全掉了
+				combatBuffShadow[rule.key] = nil
+			else
+				combatBuffShadow[rule.key] = false
+			end
+		end
+	end
+end
+
+local function OnCombatBuffCombatLog()
+	if type(CombatLogGetCurrentEventInfo) ~= "function" then return end
+	local ok, _, subevent, _, _, _, _, _, destGUID, _, _, _, spellID, _, _, auraType = pcall(CombatLogGetCurrentEventInfo)
+	if not ok then return end
+	if IsSecretValue(subevent) or type(subevent) ~= "string" then return end
+	local apply
+	if subevent == "SPELL_AURA_APPLIED" or subevent == "SPELL_AURA_REFRESH" or subevent == "SPELL_AURA_APPLIED_DOSE" then
+		apply = true
+	elseif subevent == "SPELL_AURA_REMOVED" then
+		apply = false
+	else
+		return
+	end
+	if IsSecretValue(spellID) or type(spellID) ~= "number" then return end
+	if not IsSecretValue(auraType) and auraType == "DEBUFF" then return end
+	-- 只关心落在玩家自己身上的光环
+	local pg = GetPlayerGUIDCached()
+	if not pg or IsSecretValue(destGUID) or destGUID ~= pg then return end
+	HandleCombatBuffAuraEvent(apply, spellID)
+end
+
+local combatBuffLastAlert = {} -- rule.key -> 上次报警 GetTime
+local combatBuffReported = {}  -- rule.key -> 本次缺失已在聊天栏打印
+
+local function ResetCombatBuffAlerts()
+	wipe(combatBuffLastAlert)
+	wipe(combatBuffReported)
+end
+
+local function CheckCombatBuffAlerts()
+	local enabled = GetSettings().buffAlertEnabled ~= false
+	local inCombat = IsPlayerInCombatSafe()
+	local dead = IsPlayerDeadSafe()
+	if not inCombat then
+		-- 脱战：清掉报警印记，并用战斗外的准确读数刷新影子状态（供下次进战斗与诊断用）
+		if next(combatBuffLastAlert) or next(combatBuffReported) then ResetCombatBuffAlerts() end
+		if not dead then
+			local classFile, level = GetPlayerClassLevelSafe()
+			if classFile then pcall(RefreshCombatBuffShadowFromLive, classFile, level) end
+		end
+		return
+	end
+	if not enabled then
+		if next(combatBuffLastAlert) or next(combatBuffReported) then ResetCombatBuffAlerts() end
+		return
+	end
+	if dead then
+		-- 死亡会清掉所有光环类增益：清空报警，影子记为没有，复活后仍在战斗中就能提醒补上
+		if next(combatBuffLastAlert) or next(combatBuffReported) then ResetCombatBuffAlerts() end
+		for _, rule in ipairs(COMBAT_BUFF_RULES) do
+			if rule.custom ~= "poison" then
+				combatBuffShadow[rule.key] = false
+				combatBuffShadowIds[rule.key] = {}
+			end
+		end
+		return
+	end
+
+	local classFile, level = GetPlayerClassLevelSafe()
+	if not classFile then return end
+
+	local now = GetTime()
+	local allMissing, fresh, due = {}, {}, false
+	local nextLast = {}
+	for _, rule in ipairs(COMBAT_BUFF_RULES) do
+		local state = EvaluateCombatBuffRule(rule, classFile, level)
+		if state == "missing" then
+			local label = GetCombatBuffRuleLabel(rule)
+			allMissing[#allMissing + 1] = label
+			if not combatBuffReported[rule.key] then
+				combatBuffReported[rule.key] = true
+				fresh[#fresh + 1] = label
+			end
+			local last = combatBuffLastAlert[rule.key]
+			if not last or (now - last) >= BUFF_ALERT_REPEAT then
+				nextLast[rule.key] = now
+				due = true
+			else
+				nextLast[rule.key] = last
+			end
+		else
+			combatBuffReported[rule.key] = nil
+		end
+	end
+	combatBuffLastAlert = nextLast
+
+	if due and #allMissing > 0 then
+		local text = table.concat(allMissing, L("、"))
+		ShowCenterMessage(string.format(L("战斗中缺少：%s！"), text), 1.0, 0.32, 0.24)
+		PlayAlertSound("warning")
+	end
+	if #fresh > 0 then
+		print(string.format(L("|cffff5555[战斗增益]|r 缺少：%s，战斗中记得补上！"), table.concat(fresh, L("、"))))
+	end
+end
+
+local function FormatProbeResult(v)
+	if v == true then return L("有") end
+	if v == false then return L("无") end
+	return L("未知")
+end
+
+local function ReportCombatBuffStatus(runTest, debug)
+	local classFile, level = nil, 0
+	if type(UnitClass) == "function" then
+		local ok, _, cls = pcall(UnitClass, "player")
+		if ok and not IsSecretValue(cls) and type(cls) == "string" then classFile = cls end
+	end
+	if type(UnitLevel) == "function" then
+		local ok, lv = pcall(UnitLevel, "player")
+		if ok and not IsSecretValue(lv) and type(lv) == "number" then level = lv end
+	end
+	local enabled = GetSettings().buffAlertEnabled == true
+	print(string.format(L("|cffffd154[转化CD]|r 战斗增益检查（仅战斗中报警，当前开关：%s）："), enabled and L("开启") or L("关闭")))
+	if debug then
+		print(string.format(L("  职业=%s 等级=%d 战斗中=%s 死亡=%s 该版本=%s"),
+			tostring(classFile), tonumber(level) or 0,
+			IsPlayerInCombatSafe() and L("是") or L("否"),
+			IsPlayerDeadSafe() and L("是") or L("否"),
+			ADDON_VERSION))
+		print(string.format(L("    [debug] 光环受限=%s 机密接口=%s"),
+			IsAuraDataRestricted() and L("是") or L("否"),
+			(type(C_Secrets) == "table" and type(C_Secrets.ShouldSpellAuraBeSecret) == "function") and L("有") or L("无")))
+	end
+	local applicable = 0
+	for _, rule in ipairs(COMBAT_BUFF_RULES) do
+		local state = EvaluateCombatBuffRule(rule, classFile, level)
+		if state ~= "inapplicable" or (debug and rule.class == classFile) then
+			if state ~= "inapplicable" then applicable = applicable + 1 end
+			local status
+			if state == "present" then
+				status = L("已拥有")
+			elseif state == "missing" then
+				status = L("缺失（战斗中会报警）")
+			elseif state == "inapplicable" then
+				status = L("不适用（未学会或等级不够）")
+			else
+				status = L("状态未知（不报警）")
+			end
+			local extra = ""
+			if rule.requireKnown then
+				local knownNow = IsRuleKnownByPlayer(rule)
+				local knownEff = IsRuleKnownEffective(rule)
+				extra = string.format(L("（已学=%s，缓存=%s）"),
+					knownNow and L("是") or L("否"),
+					combatBuffKnownCache[rule.key] == nil and L("无") or (combatBuffKnownCache[rule.key] and L("是") or L("否")))
+			end
+			print(string.format("  %s：%s%s", GetCombatBuffRuleLabel(rule), status, extra))
+			if debug and rule.class == classFile then
+				if rule.custom == "poison" then
+					print(string.format("    [debug] 主手=%s 副手=%s",
+						FormatProbeResult(WeaponHasImbue(16)), FormatProbeResult(WeaponHasImbue(17))))
+				else
+					local set = rule.custom == "paladin_aura" and GetPaladinAuraSet() or rule
+					local names = GetAuraNameList(set)
+					local ids = set.ids or {}
+					print(string.format(L("    [debug] 名称[%d]=%s | 按名查=%s 按ID查=%s 扫描=%s | 空结果可信=%s 影子=%s"),
+						#names, #names > 0 and table.concat(names, ",") or L("空"),
+						FormatProbeResult(ProbeAuraByNames(set)),
+						FormatProbeResult(ProbeAuraByIDs(set)),
+						FormatProbeResult(ProbeAuraByIndex(set)),
+						CanTrustAuraMiss(set) and L("是") or L("否"),
+						combatBuffShadow[rule.key] == nil and L("无") or (combatBuffShadow[rule.key] and L("有") or L("否"))))
+					if #ids > 0 then
+						local shown = {}
+						for i = 1, math.min(#ids, 8) do shown[#shown + 1] = tostring(ids[i]) end
+						print(string.format("    [debug] ID(%d)=%s%s", #ids, table.concat(shown, ","), #ids > 8 and "..." or ""))
+					end
+				end
+			end
+		end
+	end
+	if applicable == 0 then
+		print(L("  当前职业没有需要检查的增益。"))
+	end
+	if runTest then
+		ShowCenterMessage(L("战斗中缺少：战斗怒吼、强击光环！（测试）"), 1.0, 0.32, 0.24)
+		PlayAlertSound("warning")
+		print(L("|cffffd154[转化CD]|r 已触发缺失增益报警测试。"))
+	end
+end
+
 -- ===================== UI：精美暗金主面板 =====================
 local FRAME_WIDTH = 412
 local HEADER_HEIGHT = 50
 local CARD_HEIGHT = 58
 local CARD_GAP = 8
-local FOOTER_HEIGHT = 24
+local FOOTER_HEIGHT = 36
 
 local SOUND_BTN_ON = {
 	bg    = { 0.08, 0.30, 0.38, 0.94 },
@@ -1621,6 +2422,18 @@ local SOUND_BTN_OFF = {
 	hover = { 0.26, 0.27, 0.34, 0.98 },
 	bd    = { 0.48, 0.50, 0.58, 0.72 },
 	txt   = { 0.62, 0.65, 0.72 },
+}
+local BUFF_BTN_ON = {
+	bg    = { 0.66, 0.44, 0.06, 0.98 },
+	hover = { 0.80, 0.56, 0.10, 1.00 },
+	bd    = { 1.00, 0.86, 0.40, 1.00 },
+	txt   = { 1.00, 0.98, 0.90 },
+}
+local BUFF_BTN_OFF = {
+	bg    = { 0.19, 0.24, 0.34, 0.96 },
+	hover = { 0.27, 0.34, 0.48, 1.00 },
+	bd    = { 0.52, 0.66, 0.88, 0.92 },
+	txt   = { 0.86, 0.92, 1.00 },
 }
 
 local function CreateCDCard(parent, cdType)
@@ -2113,14 +2926,39 @@ local function CreateStatusFrame()
 
 	f.prepRows = {}
 
-	-- 底部提示栏（小字号 + 严格限定左右边距，永不超出框体）
+	-- 底部提示栏（小字号 + 严格限定左右边距，永不超出框体；左侧留给增益报警按钮）
 	f.hint = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	f.hint:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 8)
-	f.hint:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 8)
+	f.hint:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 118, 11)
+	f.hint:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 11)
 	f.hint:SetJustifyH("CENTER")
 	SetFontSize(f.hint, 9.5, "")
 	f.hint:SetText(L("冷却前2分钟弹窗+音效报警 · Shift+左键手动记录 · 右键隐藏"))
-	f.hint:SetTextColor(0.50, 0.55, 0.64)
+	f.hint:SetTextColor(0.56, 0.61, 0.70)
+
+	-- 左下角：战斗中缺增益报警开关按钮（留出边距、加高加宽 + 描边字，更醒目）
+	f.buffBtn = CreateStyledButton(f, 92, 24, L("增益报警:关"), {
+		bg = BUFF_BTN_OFF.bg,
+		hover = BUFF_BTN_OFF.hover,
+		bd = BUFF_BTN_OFF.bd,
+		txt = BUFF_BTN_OFF.txt,
+		fontSize = 11,
+	})
+	SetFontSize(f.buffBtn.label, 11, "OUTLINE")
+	f.buffBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 11)
+	f.buffBtn.tooltipText = L("战斗缺增益报警：已关闭（点击开启）")
+	f.buffBtn.tooltipSub = L("开启后：战斗中缺少光环 / 怒吼 / 毒药等关键增益时弹字并响铃（默认关闭）")
+	f.buffBtn:SetScript("OnClick", function()
+		local s = GetSettings()
+		s.buffAlertEnabled = not s.buffAlertEnabled
+		if not s.buffAlertEnabled then ResetCombatBuffAlerts() end
+		UpdateStatusFrame()
+		RefreshOptionsPanel()
+		if s.buffAlertEnabled then
+			print(L("|cffffd154[转化CD]|r 战斗中缺增益报警已开启。"))
+		else
+			print(L("|cffffd154[转化CD]|r 战斗中缺增益报警已关闭。"))
+		end
+	end)
 
 	f:SetScript("OnMouseDown", function(self, button)
 		if button == "RightButton" then
@@ -2420,6 +3258,17 @@ UpdateStatusFrame = function()
 	else
 		f.soundBtn.label:SetText(L("静音"))
 		f.soundBtn:SetStyleColors(SOUND_BTN_OFF.bg, SOUND_BTN_OFF.hover, SOUND_BTN_OFF.bd, SOUND_BTN_OFF.txt)
+	end
+
+	-- 左下角：战斗缺增益报警开关按钮
+	if settings.buffAlertEnabled then
+		f.buffBtn.label:SetText(L("增益报警:开"))
+		f.buffBtn:SetStyleColors(BUFF_BTN_ON.bg, BUFF_BTN_ON.hover, BUFF_BTN_ON.bd, BUFF_BTN_ON.txt)
+		f.buffBtn.tooltipText = L("战斗缺增益报警：已开启（点击关闭）")
+	else
+		f.buffBtn.label:SetText(L("增益报警:关"))
+		f.buffBtn:SetStyleColors(BUFF_BTN_OFF.bg, BUFF_BTN_OFF.hover, BUFF_BTN_OFF.bd, BUFF_BTN_OFF.txt)
+		f.buffBtn.tooltipText = L("战斗缺增益报警：已关闭（点击开启）")
 	end
 
 	-- 若当前在「出门备品」视图
@@ -2763,6 +3612,11 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 				print(string.format("    Item %d: start=%s dur=%s", m.itemID, tostring(is), tostring(id)))
 			end
 		end
+	elseif cmd == "buff" or cmd == "buffs" or cmd == "增益" then
+		local sub = (arg or ""):lower()
+		local test = sub == "test" or sub == "测试"
+		local debug = sub == "debug" or sub == "调试"
+		ReportCombatBuffStatus(test, debug)
 	elseif cmd == "help" or cmd == "?" then
 		print(L("|cffffd154[转化CD]|r 用法："))
 		print(L("  /tcd           显示/隐藏主面板"))
@@ -2776,6 +3630,7 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 		print(L("  /tcd sound     开启/关闭报警音效"))
 		print(L("  /tcd del 角色名 删除指定角色的旧记录"))
 		print(L("  /tcd reset     重置当前角色CD"))
+		print(L("  /tcd buff      查看战斗中缺增益报警状态（buff test 预览 / buff debug 诊断）"))
 		print(L("  /tcd options   打开设置（ESC → 插件 → TransmuteCD）"))
 		print(L("  /tcd debug     输出诊断信息"))
 	else
@@ -2942,7 +3797,7 @@ end
 local function CreateOptionsPanel()
 	if optionsPanel then return optionsPanel end
 	local p = CreateFrame("Frame", "TransmuteCDOptionsPanel", UIParent)
-	p:SetSize(560, 380)
+	p:SetSize(560, 410)
 	p:Hide()
 	p.name = "TransmuteCD"
 	optionsPanel = p
@@ -2992,6 +3847,13 @@ local function CreateOptionsPanel()
 		RefreshOptionsPanel()
 	end)
 
+	p.buffChk = CreateOptionCheck(p, -210, L("战斗中缺增益报警（光环 / 怒吼 / 毒药等，默认关闭）"), function(on)
+		GetSettings().buffAlertEnabled = on
+		if not on then ResetCombatBuffAlerts() end
+		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then UpdateStatusFrame() end
+		RefreshOptionsPanel()
+	end)
+
 	local syncBtn = CreateStyledButton(p, 150, 28, L("立即读取游戏内CD"), {
 		bg = { 0.08, 0.30, 0.19, 0.94 },
 		hover = { 0.12, 0.44, 0.28, 1.0 },
@@ -2999,7 +3861,7 @@ local function CreateOptionsPanel()
 		txt = { 0.84, 1.0, 0.90 },
 		fontSize = 11,
 	})
-	syncBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -218)
+	syncBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -248)
 	syncBtn.tooltipText = L("重新从游戏 API 读取当前角色正在冷却中的转化 / 研究")
 	syncBtn:SetScript("OnClick", function()
 		pcall(UpdatePlayerSkills)
@@ -3031,7 +3893,7 @@ local function CreateOptionsPanel()
 	end)
 
 	local tip = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	tip:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -262)
+	tip:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -292)
 	tip:SetWidth(500)
 	tip:SetJustifyH("LEFT")
 	tip:SetTextColor(0.58, 0.62, 0.70)
@@ -3056,6 +3918,7 @@ RefreshOptionsPanel = function()
 	SetCheckState(p.minimapChk, s.minimapButton ~= false)
 	SetCheckState(p.showOnLoginChk, s.showOnLogin ~= false)
 	SetCheckState(p.soundChk, s.soundEnabled)
+	SetCheckState(p.buffChk, s.buffAlertEnabled == true)
 end
 
 OpenOptionsPanel = function()
@@ -3166,6 +4029,7 @@ for _, ev in ipairs({
 	"ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "CHAT_MSG_SYSTEM",
 	"UNIT_SPELLCAST_SUCCEEDED", "SPELL_UPDATE_COOLDOWN",
 	"SKILL_LINES_CHANGED", "SPELLS_CHANGED", "BAG_UPDATE_DELAYED", "PLAYER_TALENT_UPDATE",
+	"COMBAT_LOG_EVENT_UNFILTERED",
 }) do
 	SafeRegister(eventFrame, ev)
 end
@@ -3192,6 +4056,7 @@ local function Init()
 	initialized = true
 	pcall(DeduplicateDB)
 	pcall(UpdatePlayerSkills)
+	pcall(RefreshCombatBuffCaches)
 	pcall(CreateStatusFrame)
 	pcall(CreateAlertPopup)
 	pcall(SetupBroker)
@@ -3210,6 +4075,7 @@ local function Init()
 		for _, delay in ipairs({ 1, 3, 6, 12 }) do
 			C_Timer.After(delay, function()
 				pcall(UpdatePlayerSkills)
+				pcall(RefreshCombatBuffCaches)
 				pcall(SyncAllFromGame)
 				if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
 					UpdateStatusFrame()
@@ -3233,20 +4099,25 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 		-- 每次进入世界后再次检测专业与合并重复角色记录
 		pcall(DeduplicateDB)
 		pcall(UpdatePlayerSkills)
+		pcall(RefreshCombatBuffCaches)
 		pcall(SyncAllFromGame)
 		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
 			UpdateStatusFrame()
 		end
 	elseif event == "SKILL_LINES_CHANGED" or event == "SPELLS_CHANGED" then
 		pcall(UpdatePlayerSkills)
+		pcall(RefreshCombatBuffCaches)
 		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
 			UpdateStatusFrame()
 		end
 	elseif event == "BAG_UPDATE_DELAYED" or event == "PLAYER_TALENT_UPDATE" then
+		pcall(RefreshCombatBuffCaches)
 		pcall(CheckAmmoAlert)
 		if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() and TransmuteCDStatusFrame.activeTab == "prep" then
 			UpdateStatusFrame()
 		end
+	elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
+		if IsPlayerInCombatSafe() then pcall(OnCombatBuffCombatLog) end
 	elseif event == "CHAT_MSG_SYSTEM" then
 		OnChatMessage(self, event, ...)
 	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
@@ -3254,6 +4125,10 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 		if not IsSecretValue(unit) and not IsSecretValue(spellID) and unit == "player" then
 			local cdType = SPELL_TO_TYPE[spellID]
 			if cdType then RecordCD(cdType) end
+			-- 战斗中成功施放增益技能：立即把影子状态记为「有」（战斗日志不可用时也能停报）
+			if type(spellID) == "number" and BUFF_RULE_IDS[spellID] then
+				HandleCombatBuffAuraEvent(true, spellID)
+			end
 		end
 	elseif event == "SPELL_UPDATE_COOLDOWN" then
 		SyncAllFromGame()
@@ -3267,6 +4142,7 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 			if self.timer >= 1 then
 				self.timer = 0
 				CheckReminders()
+				CheckCombatBuffAlerts()
 				if TransmuteCDStatusFrame and TransmuteCDStatusFrame:IsShown() then
 					UpdateStatusFrame()
 				end

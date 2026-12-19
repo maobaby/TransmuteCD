@@ -1,10 +1,10 @@
 ## Interface: 16001
 ## Title: TransmuteCD
 ## Title-zhCN: |cff00ff00健忘助手|r
-## Notes: Tracks Arcanite Bar / Refined Deeprock Salt / Mooncloth / Focused Research cooldowns with a 2-minute warning popup and sound alert; suggests travel consumables and a role-based raid kit (flasks / elixirs / potions) with Auctionator price checks.
-## Notes-zhCN: 监控奥金锭/石中盐/月布/潜心研究CD；出门备品Top3 + 团本必备整套（合剂/药剂/药水），联动拍卖行比价
+## Notes: WoW: Forever helper — tracks Arcanite Bar / Refined Deeprock Salt / Mooncloth / Focused Research cooldowns with 2-minute popups, sound alerts and cross-character tracking; optional in-combat alerts when key buffs (auras / shouts / poisons) are missing; role- & spec-aware travel consumables and max-level raid flasks/elixirs with Auctionator price checks.
+## Notes-zhCN: 无限服一站式「防健忘」插件：奥金锭/精炼石中盐/月布/潜心研究冷却监控，提前 2 分钟弹窗+音效报警并支持跨角色提醒；战斗中缺光环/怒吼/毒药等增益报警（默认关闭，左下角可开关）；按职业与当前天赋推荐出门备品和满级团本合剂/药剂，联动 Auctionator 比价补货。
 ## Author: maobaby2010
-## Version: 2.6.5
+## Version: 2.7.6
 ## SavedVariables: TransmuteCDDB
 ## OptionalDeps: Auctionator, DungeonsForever, LibDataBroker-1.1
 ## IconTexture: Interface\Icons\INV_Misc_StoneTablet_05

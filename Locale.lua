@@ -689,3 +689,89 @@ local UI_EN = {
 	["  专业列表: "] = "  Professions: ",
 }
 for k, v in pairs(UI_EN) do EN[k] = v end
+
+-- ===================== 战斗缺增益报警（v2.7.0） =====================
+local BUFF_EN = {
+	["强击光环"] = "Trueshot Aura",
+	["猎人守护"] = "Hunter Aspect",
+	["战斗怒吼"] = "Battle Shout",
+	["光环"] = "Aura",
+	["祝福"] = "Blessing",
+	["真言术：韧"] = "Power Word: Fortitude",
+	["心灵之火"] = "Inner Fire",
+	["神圣之灵"] = "Divine Spirit",
+	["暗影形态"] = "Shadowform",
+	["冰甲/法师护甲"] = "Frost/Ice/Mage Armor",
+	["奥术智慧"] = "Arcane Intellect",
+	["魔甲术"] = "Demon Armor",
+	["闪电之盾/水之护盾"] = "Lightning/Water Shield",
+	["野性印记"] = "Mark of the Wild",
+	["枭兽形态"] = "Moonkin Form",
+	["战斗中缺少：%s！"] = "Missing in combat: %s!",
+	["|cffff5555[战斗增益]|r 缺少：%s，战斗中记得补上！"] = "|cffff5555[Combat Buffs]|r Missing: %s - recast it in combat!",
+	["|cffffd154[转化CD]|r 战斗增益检查（仅战斗中报警）："] = "|cffffd154[TransmuteCD]|r Combat buff check (alerts in combat only):",
+	["已拥有"] = "Active",
+	["缺失（战斗中会报警）"] = "Missing (alerts in combat)",
+	["状态未知（不报警）"] = "Unknown (no alert)",
+	["  当前职业没有需要检查的增益。"] = "  No buffs to check for this class.",
+	["战斗中缺少：战斗怒吼、强击光环！（测试）"] = "Missing in combat: Battle Shout, Trueshot Aura! (test)",
+	["|cffffd154[转化CD]|r 已触发缺失增益报警测试。"] = "|cffffd154[TransmuteCD]|r Missing-buff alert test triggered.",
+	["  /tcd buff      查看战斗中缺增益报警状态（buff test 预览报警）"] = "  /tcd buff      show combat missing-buff status (buff test previews the alert)",
+	["战斗中缺增益报警（光环 / 怒吼 / 毒药等）"] = "Combat missing-buff alerts (auras / shouts / poisons, etc.)",
+}
+for k, v in pairs(BUFF_EN) do EN[k] = v end
+
+-- ===================== 战斗缺增益报警 2.7.1 调整 =====================
+local BUFF_EN_271 = {
+	["雄鹰守护"] = "Aspect of the Hawk",
+	["光环（按天赋）"] = "Aura (by spec)",
+	["虔诚光环"] = "Devotion Aura",
+	["专注光环"] = "Concentration Aura",
+	["惩戒光环"] = "Retribution Aura",
+	["光环（虔诚/专注/惩戒任一）"] = "Aura (Devotion / Concentration / Retribution)",
+	["开启"] = "ON",
+	["关闭"] = "OFF",
+	["增益:开"] = "Buffs: ON",
+	["增益:关"] = "Buffs: OFF",
+	["战斗中缺增益报警开关"] = "Combat missing-buff alert switch",
+	["开启后：战斗中缺少光环 / 怒吼 / 毒药等关键增益时弹字并响铃（默认关闭）"] = "When on, shows a screen message and plays a sound in combat if key buffs (auras / shouts / poisons, etc.) are missing (off by default)",
+	["|cffffd154[转化CD]|r 战斗中缺增益报警已开启。"] = "|cffffd154[TransmuteCD]|r Combat missing-buff alerts enabled.",
+	["|cffffd154[转化CD]|r 战斗中缺增益报警已关闭。"] = "|cffffd154[TransmuteCD]|r Combat missing-buff alerts disabled.",
+	["战斗中缺增益报警（光环 / 怒吼 / 毒药等，默认关闭）"] = "Combat missing-buff alerts (auras / shouts / poisons, etc.; off by default)",
+	["|cffffd154[转化CD]|r 战斗增益检查（仅战斗中报警，当前开关：%s）："] = "|cffffd154[TransmuteCD]|r Combat buff check (alerts in combat only; switch: %s):",
+}
+for k, v in pairs(BUFF_EN_271) do EN[k] = v end
+
+-- ===================== 2.7.3 左下角增益报警按钮文案 =====================
+local BUFF_EN_273 = {
+	["增益报警:开"] = "Buff alert: ON",
+	["增益报警:关"] = "Buff alert: OFF",
+	["战斗缺增益报警：已开启（点击关闭）"] = "Combat missing-buff alerts: ON (click to turn off)",
+	["战斗缺增益报警：已关闭（点击开启）"] = "Combat missing-buff alerts: OFF (click to turn on)",
+}
+for k, v in pairs(BUFF_EN_273) do EN[k] = v end
+
+-- ===================== 2.7.5 增益诊断（/tcd buff debug） =====================
+local BUFF_EN_275 = {
+	["是"] = "Yes",
+	["否"] = "No",
+	["有"] = "Yes",
+	["无"] = "No",
+	["未知"] = "Unknown",
+	["空"] = "empty",
+	["不适用（未学会或等级不够）"] = "N/A (not learned or level too low)",
+	["（已学=%s，缓存=%s）"] = " (known=%s, cached=%s)",
+	["  职业=%s 等级=%d 战斗中=%s 死亡=%s 该版本=%s"] = "  Class=%s Level=%d InCombat=%s Dead=%s Version=%s",
+	["    [debug] 名称[%d]=%s | 按名查=%s 按ID查=%s 扫描=%s"] = "    [debug] Names[%d]=%s | byName=%s byID=%s scan=%s",
+	["    [debug] ID(%d)=%s%s"] = "    [debug] IDs(%d)=%s%s",
+	["    [debug] 主手=%s 副手=%s"] = "    [debug] MainHand=%s OffHand=%s",
+	["  /tcd buff      查看战斗中缺增益报警状态（buff test 预览 / buff debug 诊断）"] = "  /tcd buff      show combat missing-buff status (buff test previews / buff debug diagnoses)",
+}
+for k, v in pairs(BUFF_EN_275) do EN[k] = v end
+
+-- ===================== 2.7.6 增益诊断补充（光环受限 / 影子状态） =====================
+local BUFF_EN_276 = {
+	["    [debug] 光环受限=%s 机密接口=%s"] = "    [debug] AurasRestricted=%s SecretAPI=%s",
+	["    [debug] 名称[%d]=%s | 按名查=%s 按ID查=%s 扫描=%s | 空结果可信=%s 影子=%s"] = "    [debug] Names[%d]=%s | byName=%s byID=%s scan=%s | missTrusted=%s shadow=%s",
+}
+for k, v in pairs(BUFF_EN_276) do EN[k] = v end

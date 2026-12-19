@@ -316,6 +316,12 @@ local function IsTankProfile(profile, classFile)
 	return false
 end
 
+-- 供其他模块复用：返回主修天赋系序号、系名、投入点数、来源（trait/spec/tab）、原生 specID
+function Prep.GetPrimaryTalentTab()
+	local tab, tabName, pts, source, specID = DetectPrimaryTalentTab()
+	return tab, tabName, pts, source, specID
+end
+
 -- 给 /tcd diag 输出当前职业/天赋识别结果（via = trait / spec / tab）
 function Prep.GetProfileDebug()
 	local ok, profile, classFile = pcall(GetClassProfile)
