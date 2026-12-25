@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- 本地化：Locale.lua 提供 ns.L；缺失时退化为原文
 local L = ns.L or function(s) return s end
 
-local ADDON_VERSION = "2.7.6" -- 与 TransmuteCD.toc 的 ## Version 保持一致
+local ADDON_VERSION = "2.8.0" -- 与 TransmuteCD.toc 的 ## Version 保持一致
 ns.version = ADDON_VERSION
 
 -- ===================== 诊断日志 =====================
@@ -346,7 +346,16 @@ local function GetSettings()
 		s.buffAlertEnabled = false
 	end
 	if s.buffAlertEnabled == nil then s.buffAlertEnabled = false end
+	if s.theme == nil then s.theme = "classic" end
 	return s
+end
+
+local function GetTheme()
+	local id = GetSettings().theme
+	if ns.Themes and ns.Themes.Get then
+		return ns.Themes.Get(id)
+	end
+	return nil
 end
 
 -- 分离"2分钟提前报警"和"完全就绪报警"标记，互不吞掉
@@ -365,6 +374,8 @@ local UpdateAlertPopup
 local DismissAlertFor
 local RefreshOptionsPanel
 local OpenOptionsPanel
+local ApplyTheme
+local SwitchTheme
 
 -- ===================== 图标获取 =====================
 local function GetCDIcon(cdType)
@@ -1216,51 +1227,32 @@ local function CreateRoundedFrame(frameType, name, parent)
 	return CreateFrame(frameType, name, parent, template)
 end
 
--- 统一小圆角样式（使用暴雪原生平滑圆角 Tooltip 边框，兼顾所有版本）
+-- 现代暗璃极细边框样式（1px 柔光发丝边 + 透亮暗璃底板，彻底替代老旧粗棕色 Tooltip 框）
 local function ApplyRoundedStyle(frame, edgeSize, inset, bgR, bgG, bgB, bgA, bdR, bdG, bdB, bdA)
-	edgeSize = edgeSize or 12
-	inset = inset or 3
-	if frame.SetBackdrop then
-		frame:SetBackdrop({
-			bgFile   = "Interface\\Buttons\\WHITE8x8",
-			edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-			tile     = false,
-			edgeSize = edgeSize,
-			insets   = { left = inset, right = inset, top = inset, bottom = inset },
-		})
-		frame:SetBackdropColor(bgR, bgG, bgB, bgA)
-		frame:SetBackdropBorderColor(bdR, bdG, bdB, bdA)
-		frame._useBackdrop = true
-	else
-		frame._fallbackBg = frame:CreateTexture(nil, "BACKGROUND")
-		frame._fallbackBg:SetAllPoints(frame)
-		frame._fallbackBg:SetColorTexture(bgR, bgG, bgB, bgA)
-		frame._fallbackBorder = CreateBorderLines(frame, 1, bdR, bdG, bdB, bdA)
-	end
+	frame._glassBg = frame:CreateTexture(nil, "BACKGROUND", nil, -6)
+	frame._glassBg:SetAllPoints(frame)
+	frame._glassBg:SetColorTexture(bgR, bgG, bgB, bgA)
+	frame._glassBorder = CreateBorderLines(frame, 1, bdR, bdG, bdB, bdA, 0)
 
 	function frame:SetRoundedBgColor(r, g, b, a)
-		if self._useBackdrop then
-			self:SetBackdropColor(r, g, b, a)
-		elseif self._fallbackBg then
-			self._fallbackBg:SetColorTexture(r, g, b, a)
+		if self._glassBg then
+			self._glassBg:SetColorTexture(r, g, b, a)
 		end
 	end
 
 	function frame:SetRoundedBorderColor(r, g, b, a)
-		if self._useBackdrop then
-			self:SetBackdropBorderColor(r, g, b, a)
-		elseif self._fallbackBorder then
-			self._fallbackBorder:SetColor(r, g, b, a)
+		if self._glassBorder then
+			self._glassBorder:SetColor(r, g, b, a)
 		end
 	end
 end
 
--- 支持自定义独立底色、悬停色、边框色与小字号的小圆角精致按钮
+-- 支持自定义独立底色、悬停色、边框色与玻璃微光高光的现代精致按钮
 local function CreateStyledButton(parent, width, height, text, style)
 	style = style or {}
-	local bg  = style.bg    or { 0.16, 0.17, 0.24, 0.92 }
-	local hov = style.hover or { math.min(1, bg[1] + 0.10), math.min(1, bg[2] + 0.10), math.min(1, bg[3] + 0.12), 1.0 }
-	local bd  = style.bd    or { 0.85, 0.72, 0.34, 0.72 }
+	local bg  = style.bg    or { 0.12, 0.15, 0.24, 0.86 }
+	local hov = style.hover or { math.min(1, bg[1] + 0.10), math.min(1, bg[2] + 0.10), math.min(1, bg[3] + 0.12), 0.98 }
+	local bd  = style.bd    or { 0.85, 0.72, 0.34, 0.76 }
 	local txt = style.txt   or { 0.96, 0.94, 0.88 }
 	local fontSize = style.fontSize or 10.5
 
@@ -1272,6 +1264,16 @@ local function CreateStyledButton(parent, width, height, text, style)
 	btn._txtColor = txt
 
 	ApplyRoundedStyle(btn, 9, 2, bg[1], bg[2], bg[3], bg[4], bd[1], bd[2], bd[3], bd[4])
+
+	btn.gloss = btn:CreateTexture(nil, "ARTWORK", nil, -1)
+	btn.gloss:SetPoint("TOPLEFT", btn, "TOPLEFT", 1, -1)
+	btn.gloss:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -1, 1)
+	if ns.Themes and ns.Themes.MEDIA then
+		btn.gloss:SetTexture(ns.Themes.MEDIA .. "bar_sheen.tga")
+		btn.gloss:SetAlpha(0.36)
+	else
+		btn.gloss:SetColorTexture(1, 1, 1, 0.06)
+	end
 
 	btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 	btn.label:SetPoint("CENTER", btn, "CENTER", 0, 0)
@@ -1317,11 +1319,49 @@ local function CreateStyledButton(parent, width, height, text, style)
 end
 
 -- ===================== UI：2分钟预警 / 就绪 精美弹窗 =====================
+local POPUP_WIDTH = 404
+local POPUP_HEIGHT = 148
+local POPUP_HEADER_H = 38
+
+local function ApplyPopupTheme(p, t)
+	if not p or not t then return end
+	local pt = t.popup
+	p.shadow:SetRoundedBgColor(t.shadowBg[1], t.shadowBg[2], t.shadowBg[3], t.shadowBg[4])
+	p.shadow:SetRoundedBorderColor(t.shadowBorder[1], t.shadowBorder[2], t.shadowBorder[3], t.shadowBorder[4])
+	p:SetRoundedBgColor(pt.bg[1], pt.bg[2], pt.bg[3], pt.bg[4])
+	if p.bgArt and t.bgTexture then
+		p.bgArt:SetTexture(t.bgTexture)
+		p.bgArt:SetAlpha(t.bgAlpha or 0.95)
+	end
+	if p.headerArt and t.headerTexture then
+		p.headerArt:SetTexture(t.headerTexture)
+		p.headerArt:SetAlpha(0.75)
+	end
+	if p.innerRim then
+		p.innerRim:SetColorTexture(t.innerRim[1], t.innerRim[2], t.innerRim[3], t.innerRim[4])
+	end
+	p.div:SetColorTexture(pt.div[1], pt.div[2], pt.div[3], pt.div[4])
+	p.extraInfo:SetTextColor(pt.extraColor[1], pt.extraColor[2], pt.extraColor[3])
+
+	p.openBtn:SetStyleColors(pt.openBtn.bg, pt.openBtn.hover, pt.openBtn.bd, pt.openBtn.txt)
+	p.okBtn:SetStyleColors(pt.okBtn.bg, pt.okBtn.hover, pt.okBtn.bd, pt.okBtn.txt)
+	p.closeBtn:SetStyleColors(pt.closeBtn.bg, pt.closeBtn.hover, pt.closeBtn.bd, pt.closeBtn.txt)
+
+	if p.classicDecor then
+		p.classicDecor:SetShown(not t.festive)
+		p.classicDecor:SetCornerColor(t.cornerColor[1], t.cornerColor[2], t.cornerColor[3], t.cornerColor[4])
+	end
+	if p.xmasDecor then
+		p.xmasDecor:SetShown(t.festive)
+	end
+end
+
 local function CreateAlertPopup()
 	if TransmuteCDAlertPopup then return TransmuteCDAlertPopup end
+	local t = GetTheme()
 
 	local p = CreateRoundedFrame("Frame", "TransmuteCDAlertPopup", UIParent)
-	p:SetSize(382, 138)
+	p:SetSize(POPUP_WIDTH, POPUP_HEIGHT)
 	p:SetPoint("CENTER", UIParent, "CENTER", 0, 175)
 	p:SetFrameStrata("DIALOG")
 	p:SetFrameLevel(100)
@@ -1332,26 +1372,43 @@ local function CreateAlertPopup()
 	p:SetScript("OnDragStart", function(self) self:StartMoving() end)
 	p:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
 
-	-- 圆角外阴影
+	-- 柔光暗璃外阴影
 	p.shadow = CreateRoundedFrame("Frame", nil, p)
 	p.shadow:SetFrameLevel(math.max(1, p:GetFrameLevel() - 1))
-	p.shadow:SetPoint("TOPLEFT", p, "TOPLEFT", -4, 4)
-	p.shadow:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", 4, -4)
-	ApplyRoundedStyle(p.shadow, 14, 4, 0, 0, 0, 0.58, 0, 0, 0, 0.65)
+	p.shadow:SetPoint("TOPLEFT", p, "TOPLEFT", -6, 6)
+	p.shadow:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", 6, -6)
+	ApplyRoundedStyle(p.shadow, 14, 4, 0, 0, 0, 0.50, 0, 0, 0, 0.28)
 
-	-- 小圆角主体与发光边框
-	ApplyRoundedStyle(p, 13, 3, 0.07, 0.08, 0.12, 0.97, 1.0, 0.68, 0.16, 0.95)
+	-- 现代极细边框主体
+	ApplyRoundedStyle(p, 13, 3, 0.05, 0.06, 0.11, 0.96, 1.0, 0.68, 0.16, 0.95)
+
+	-- 自定义插画底纹 + 顶栏插画
+	p.bgArt = p:CreateTexture(nil, "BACKGROUND", nil, -4)
+	p.bgArt:SetPoint("TOPLEFT", p, "TOPLEFT", 1, -1)
+	p.bgArt:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -1, 1)
+
+	p.headerArt = p:CreateTexture(nil, "BACKGROUND", nil, -3)
+	p.headerArt:SetPoint("TOPLEFT", p, "TOPLEFT", 1, -1)
+	p.headerArt:SetPoint("TOPRIGHT", p, "TOPRIGHT", -1, -1)
+	p.headerArt:SetHeight(POPUP_HEADER_H)
+	p.headerArt:SetTexCoord(0, 1, 0, 0.76)
 
 	-- 顶部柔光渐变装饰
 	p.topSheen = p:CreateTexture(nil, "ARTWORK", nil, -1)
-	p.topSheen:SetPoint("TOPLEFT", p, "TOPLEFT", 4, -4)
-	p.topSheen:SetPoint("TOPRIGHT", p, "TOPRIGHT", -4, -4)
-	p.topSheen:SetHeight(30)
-	SetVerticalGradient(p.topSheen, 0.22, 0.15, 0.08, 0.55, 0.07, 0.08, 0.12, 0.0)
+	p.topSheen:SetPoint("TOPLEFT", p, "TOPLEFT", 1, -1)
+	p.topSheen:SetPoint("TOPRIGHT", p, "TOPRIGHT", -1, -1)
+	p.topSheen:SetHeight(POPUP_HEADER_H)
+	SetVerticalGradient(p.topSheen, 0.22, 0.15, 0.08, 0.45, 0.05, 0.06, 0.11, 0.0)
+
+	-- 顶部内高光细线
+	p.innerRim = p:CreateTexture(nil, "ARTWORK", nil, 1)
+	p.innerRim:SetPoint("TOPLEFT", p, "TOPLEFT", 10, -4)
+	p.innerRim:SetPoint("TOPRIGHT", p, "TOPRIGHT", -10, -4)
+	p.innerRim:SetHeight(1)
 
 	-- 顶部状态标签
 	p.badge = p:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-	p.badge:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -12)
+	p.badge:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -14)
 	SetFontSize(p.badge, 12.5, "")
 	p.badge:SetText(L("冷却即将就绪"))
 
@@ -1363,7 +1420,7 @@ local function CreateAlertPopup()
 		txt = { 1.0, 0.85, 0.85 },
 		fontSize = 11,
 	})
-	p.closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -10, -9)
+	p.closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -12, -12)
 	p.closeBtn:SetScript("OnClick", function()
 		wipe(activeAlerts)
 		p:Hide()
@@ -1371,15 +1428,15 @@ local function CreateAlertPopup()
 
 	-- 分隔线
 	p.div = p:CreateTexture(nil, "ARTWORK")
-	p.div:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -34)
-	p.div:SetPoint("TOPRIGHT", p, "TOPRIGHT", -14, -34)
+	p.div:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -POPUP_HEADER_H)
+	p.div:SetPoint("TOPRIGHT", p, "TOPRIGHT", -14, -POPUP_HEADER_H)
 	p.div:SetHeight(1)
 	p.div:SetColorTexture(1, 0.78, 0.28, 0.28)
 
 	-- 小圆角图标容器
 	p.iconFrame = CreateRoundedFrame("Frame", nil, p)
-	p.iconFrame:SetSize(46, 46)
-	p.iconFrame:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -44)
+	p.iconFrame:SetSize(48, 48)
+	p.iconFrame:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -(POPUP_HEADER_H + 10))
 	ApplyRoundedStyle(p.iconFrame, 9, 2, 0.04, 0.04, 0.06, 0.95, 1.0, 0.75, 0.22, 0.95)
 
 	p.icon = p.iconFrame:CreateTexture(nil, "ARTWORK")
@@ -1399,14 +1456,14 @@ local function CreateAlertPopup()
 	p.countdown:SetJustifyH("LEFT")
 
 	p.extraInfo = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	p.extraInfo:SetPoint("TOPLEFT", p.countdown, "BOTTOMLEFT", 0, -3)
+	p.extraInfo:SetPoint("TOPLEFT", p.countdown, "BOTTOMLEFT", 0, -4)
 	p.extraInfo:SetPoint("RIGHT", p, "RIGHT", -16, 0)
 	p.extraInfo:SetJustifyH("LEFT")
 	SetFontSize(p.extraInfo, 10.5, "")
 	p.extraInfo:SetTextColor(0.68, 0.72, 0.80)
 
 	-- 底部按钮栏
-	p.openBtn = CreateStyledButton(p, 96, 24, L("打开主面板"), {
+	p.openBtn = CreateStyledButton(p, 100, 24, L("打开主面板"), {
 		bg = { 0.11, 0.26, 0.38, 0.94 },
 		hover = { 0.16, 0.38, 0.54, 1.0 },
 		bd = { 0.38, 0.76, 0.96, 0.85 },
@@ -1423,7 +1480,7 @@ local function CreateAlertPopup()
 		end
 	end)
 
-	p.okBtn = CreateStyledButton(p, 96, 24, L("知道了"), {
+	p.okBtn = CreateStyledButton(p, 100, 24, L("知道了"), {
 		bg = { 0.38, 0.27, 0.08, 0.94 },
 		hover = { 0.52, 0.38, 0.12, 1.0 },
 		bd = { 0.95, 0.76, 0.26, 0.90 },
@@ -1443,6 +1500,17 @@ local function CreateAlertPopup()
 		end
 	end)
 
+	-- 经典四角角花 & 圣诞彩灯飘雪冬青装饰
+	if ns.Themes then
+		p.classicDecor = ns.Themes.AttachClassicDecor(p, { cornerSize = 18, inset = 2 })
+		p.xmasDecor = ns.Themes.AttachChristmasDecor(p, {
+			width = POPUP_WIDTH,
+			flakeCount = 12,
+			bulbCount = 8,
+			hollySize = 26,
+		})
+	end
+
 	-- 呼吸灯边框动画
 	p.pulseTime = 0
 	p:SetScript("OnUpdate", function(self, elapsed)
@@ -1452,6 +1520,7 @@ local function CreateAlertPopup()
 		self:SetRoundedBorderColor(cr, cg, cb, alpha)
 	end)
 
+	if t then ApplyPopupTheme(p, t) end
 	p:Hide()
 	return p
 end
@@ -1466,6 +1535,8 @@ UpdateAlertPopup = function()
 		return
 	end
 
+	local t = GetTheme()
+	local pt = t and t.popup
 	local meta = CD_META[primary.cdType]
 	local remaining
 	if primary.mockExpire then
@@ -1481,16 +1552,26 @@ UpdateAlertPopup = function()
 	p.icon:SetTexture(GetCDIcon(primary.cdType))
 
 	if isReady then
-		p.glowR, p.glowG, p.glowB = 0.20, 0.90, 0.48
-		p.iconFrame:SetRoundedBorderColor(0.25, 0.92, 0.50, 0.95)
-		SetVerticalGradient(p.topSheen, 0.08, 0.24, 0.15, 0.55, 0.07, 0.08, 0.12, 0.0)
-		p.badge:SetText(L("|cff34eb7a◆ 冷却已就绪|r") .. (primary.isTest and L("  |cff888888(测试预览)|r") or ""))
+		local gl = pt and pt.readyGlow or { 0.20, 0.90, 0.48 }
+		local ib = pt and pt.readyIconBd or { 0.25, 0.92, 0.50, 0.95 }
+		local st = pt and pt.readySheenTop or { 0.08, 0.24, 0.15, 0.55 }
+		local sb = pt and pt.readySheenBot or { 0.07, 0.08, 0.12, 0.0 }
+		p.glowR, p.glowG, p.glowB = gl[1], gl[2], gl[3]
+		p.iconFrame:SetRoundedBorderColor(ib[1], ib[2], ib[3], ib[4])
+		SetVerticalGradient(p.topSheen, st[1], st[2], st[3], st[4], sb[1], sb[2], sb[3], sb[4])
+		local badgeBase = L((pt and pt.readyBadgeKey) or "|cff34eb7a◆ 冷却已就绪|r")
+		p.badge:SetText(badgeBase .. (primary.isTest and L("  |cff888888(测试预览)|r") or ""))
 		p.countdown:SetText(L("|cff34eb7a已就绪，可以立即使用！|r"))
 	else
-		p.glowR, p.glowG, p.glowB = 1.0, 0.58, 0.14
-		p.iconFrame:SetRoundedBorderColor(1.0, 0.65, 0.18, 0.95)
-		SetVerticalGradient(p.topSheen, 0.25, 0.16, 0.06, 0.55, 0.07, 0.08, 0.12, 0.0)
-		p.badge:SetText(L("|cffffaa2b▲ 冷却即将就绪（2分钟预警）|r") .. (primary.isTest and L("  |cff888888(测试预览)|r") or ""))
+		local gl = pt and pt.warnGlow or { 1.0, 0.58, 0.14 }
+		local ib = pt and pt.warnIconBd or { 1.0, 0.65, 0.18, 0.95 }
+		local st = pt and pt.warnSheenTop or { 0.25, 0.16, 0.06, 0.55 }
+		local sb = pt and pt.warnSheenBot or { 0.07, 0.08, 0.12, 0.0 }
+		p.glowR, p.glowG, p.glowB = gl[1], gl[2], gl[3]
+		p.iconFrame:SetRoundedBorderColor(ib[1], ib[2], ib[3], ib[4])
+		SetVerticalGradient(p.topSheen, st[1], st[2], st[3], st[4], sb[1], sb[2], sb[3], sb[4])
+		local badgeBase = L((pt and pt.warnBadgeKey) or "|cffffaa2b▲ 冷却即将就绪（2分钟预警）|r")
+		p.badge:SetText(badgeBase .. (primary.isTest and L("  |cff888888(测试预览)|r") or ""))
 		p.countdown:SetText(string.format(L("距离就绪仅剩：|cffffd154%s|r"), FormatRemaining(remaining)))
 	end
 
@@ -2404,37 +2485,204 @@ local function ReportCombatBuffStatus(runTest, debug)
 	end
 end
 
--- ===================== UI：精美暗金主面板 =====================
-local FRAME_WIDTH = 412
-local HEADER_HEIGHT = 50
-local CARD_HEIGHT = 58
+-- ===================== UI：现代暗璃多皮肤主面板 =====================
+local FRAME_WIDTH = 436
+local HEADER_HEIGHT = 56
+local CARD_HEIGHT = 60
 local CARD_GAP = 8
-local FOOTER_HEIGHT = 36
+local FOOTER_HEIGHT = 38
+local QUEST_HEADER_H = 60   -- 任务视图：标题 + 搜索框 + 汇总行 占用的固定高度
+local QUEST_VIEW_MAX_H = 540 -- 任务视图：滚动列表最大可见高度
 
-local SOUND_BTN_ON = {
-	bg    = { 0.08, 0.30, 0.38, 0.94 },
-	hover = { 0.13, 0.42, 0.52, 1.00 },
-	bd    = { 0.34, 0.80, 0.96, 0.85 },
-	txt   = { 0.82, 0.96, 1.00 },
-}
-local SOUND_BTN_OFF = {
-	bg    = { 0.18, 0.19, 0.24, 0.88 },
-	hover = { 0.26, 0.27, 0.34, 0.98 },
-	bd    = { 0.48, 0.50, 0.58, 0.72 },
-	txt   = { 0.62, 0.65, 0.72 },
-}
-local BUFF_BTN_ON = {
-	bg    = { 0.66, 0.44, 0.06, 0.98 },
-	hover = { 0.80, 0.56, 0.10, 1.00 },
-	bd    = { 1.00, 0.86, 0.40, 1.00 },
-	txt   = { 1.00, 0.98, 0.90 },
-}
-local BUFF_BTN_OFF = {
-	bg    = { 0.19, 0.24, 0.34, 0.96 },
-	hover = { 0.27, 0.34, 0.48, 1.00 },
-	bd    = { 0.52, 0.66, 0.88, 0.92 },
-	txt   = { 0.86, 0.92, 1.00 },
-}
+-- ===================== 顶栏「设置」菜单（收起/测试/音效/皮肤 合并入口） =====================
+local SETTINGS_MENU_W = 178
+local SETTINGS_MENU_ROW_H = 24
+
+local function HideSettingsMenu(f)
+	if not f then return end
+	if f.settingsMenu and f.settingsMenu:IsShown() then f.settingsMenu:Hide() end
+	if f.settingsOverlay and f.settingsOverlay:IsShown() then f.settingsOverlay:Hide() end
+end
+
+local function ApplySettingsMenuTheme(f, t)
+	local menu = f and f.settingsMenu
+	if not menu or not t then return end
+	menu:SetRoundedBgColor(t.menuBg[1], t.menuBg[2], t.menuBg[3], t.menuBg[4])
+	menu:SetRoundedBorderColor(t.menuBorder[1], t.menuBorder[2], t.menuBorder[3], t.menuBorder[4])
+	if menu.sep then
+		menu.sep:SetColorTexture(t.menuSep[1], t.menuSep[2], t.menuSep[3], t.menuSep[4])
+	end
+	for _, row in ipairs(menu.rows or {}) do
+		row.label:SetTextColor(t.menuText[1], t.menuText[2], t.menuText[3])
+		row.hl:SetColorTexture(t.menuHover[1], t.menuHover[2], t.menuHover[3], t.menuHover[4])
+	end
+end
+
+local function UpdateSettingsMenu(f)
+	local menu = f and f.settingsMenu
+	if not menu or not menu.rows then return end
+	local s = GetSettings()
+	if menu.rows[1] then
+		menu.rows[1].label:SetText(s.showAlts and L("多角色总览：收起") or L("多角色总览：展开"))
+	end
+	if menu.rows[3] then
+		menu.rows[3].label:SetText(s.soundEnabled and L("报警音效：开") or L("报警音效：关"))
+	end
+	if menu.rows[4] then
+		menu.rows[4].label:SetText(s.theme == "christmas" and L("界面皮肤：冬幕圣诞") or L("界面皮肤：暗金经典"))
+	end
+	local t = GetTheme()
+	if t then ApplySettingsMenuTheme(f, t) end
+end
+
+local function EnsureSettingsMenu(f)
+	if f.settingsMenu then return f.settingsMenu end
+
+	local overlay = CreateFrame("Frame", nil, UIParent)
+	overlay:SetAllPoints(UIParent)
+	overlay:SetFrameStrata("MEDIUM")
+	overlay:EnableMouse(true)
+	overlay:Hide()
+	overlay:SetScript("OnMouseDown", function() HideSettingsMenu(f) end)
+	f.settingsOverlay = overlay
+
+	local menuH = SETTINGS_MENU_ROW_H * 5 + 6 * 2 + 6
+	local menu = CreateRoundedFrame("Frame", nil, UIParent)
+	menu:SetSize(SETTINGS_MENU_W, menuH)
+	menu:SetFrameStrata("MEDIUM")
+	ApplyRoundedStyle(menu, 10, 2, 0.08, 0.09, 0.13, 0.98, 0.86, 0.68, 0.28, 0.94)
+	menu:Hide()
+	menu:SetScript("OnHide", function()
+		if overlay:IsShown() then overlay:Hide() end
+	end)
+	f.settingsMenu = menu
+	menu.rows = {}
+
+	local function rowY(i)
+		return -6 - (i - 1) * SETTINGS_MENU_ROW_H - ((i >= 5) and 6 or 0)
+	end
+	local function addRow(i, label, onClick)
+		local row = CreateFrame("Button", nil, menu)
+		row:SetHeight(SETTINGS_MENU_ROW_H)
+		row:SetPoint("TOPLEFT", menu, "TOPLEFT", 4, rowY(i))
+		row:SetPoint("TOPRIGHT", menu, "TOPRIGHT", -4, rowY(i))
+		row.hl = row:CreateTexture(nil, "HIGHLIGHT")
+		row.hl:SetAllPoints(row)
+		row.hl:SetColorTexture(1, 1, 1, 0.08)
+		row.label = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		row.label:SetPoint("LEFT", row, "LEFT", 8, 0)
+		SetFontSize(row.label, 10.5, "")
+		row.label:SetTextColor(0.90, 0.94, 1.0)
+		row.label:SetText(label)
+		row:SetScript("OnClick", function()
+			HideSettingsMenu(f)
+			if onClick then onClick() end
+		end)
+		menu.rows[i] = row
+		return row
+	end
+
+	addRow(1, L("多角色总览：展开"), function()
+		local s = GetSettings()
+		s.showAlts = not s.showAlts
+		UpdateStatusFrame()
+	end)
+	addRow(2, L("测试预警弹窗"), function()
+		PlayAlertSound("warning")
+		ShowAlertPopup(GetCharKey(), "research", "pre", 119)
+	end)
+	addRow(3, L("报警音效：开"), function()
+		local s = GetSettings()
+		s.soundEnabled = not s.soundEnabled
+		UpdateStatusFrame()
+		if RefreshOptionsPanel then RefreshOptionsPanel() end
+		if s.soundEnabled then PlaySoundOnce("ready") end
+	end)
+	addRow(4, L("界面皮肤：暗金经典"), function()
+		SwitchTheme()
+	end)
+
+	local sep = menu:CreateTexture(nil, "ARTWORK")
+	sep:SetHeight(1)
+	sep:SetPoint("TOPLEFT", menu, "TOPLEFT", 10, rowY(5) + 5)
+	sep:SetPoint("TOPRIGHT", menu, "TOPRIGHT", -10, rowY(5) + 5)
+	sep:SetColorTexture(0.80, 0.64, 0.26, 0.34)
+	menu.sep = sep
+
+	addRow(5, L("打开设置页…"), function()
+		if OpenOptionsPanel then OpenOptionsPanel() end
+	end)
+
+	local t = GetTheme()
+	if t then ApplySettingsMenuTheme(f, t) end
+	return menu
+end
+
+local function ToggleSettingsMenu(f)
+	local menu = EnsureSettingsMenu(f)
+	if menu:IsShown() then
+		HideSettingsMenu(f)
+		return
+	end
+	UpdateSettingsMenu(f)
+	local level = f:GetFrameLevel() or 1
+	if f.settingsOverlay then f.settingsOverlay:SetFrameLevel(level + 3) end
+	menu:SetFrameLevel(level + 5)
+	menu:ClearAllPoints()
+	menu:SetPoint("TOPRIGHT", f.settingsBtn, "TOPRIGHT", 0, -SETTINGS_MENU_ROW_H)
+	if f.settingsOverlay then f.settingsOverlay:Show() end
+	menu:Show()
+end
+
+local function ApplyCardTheme(card, t)
+	if not card or not t then return end
+	card:SetRoundedBgColor(t.cardBg[1], t.cardBg[2], t.cardBg[3], t.cardBg[4])
+	if card.sheen then
+		SetVerticalGradient(card.sheen,
+			t.cardSheenTop[1], t.cardSheenTop[2], t.cardSheenTop[3], t.cardSheenTop[4],
+			t.cardSheenBot[1], t.cardSheenBot[2], t.cardSheenBot[3], t.cardSheenBot[4])
+	end
+	if card.snowCap then
+		if t.snowEaveTex and t.cardSnowCap then
+			card.snowCap:SetTexture(t.snowEaveTex)
+			card.snowCap:SetVertexColor(t.cardSnowCap[1], t.cardSnowCap[2], t.cardSnowCap[3], t.cardSnowCap[4])
+			card.snowCap:Show()
+		elseif t.cardSnowCap then
+			card.snowCap:SetColorTexture(t.cardSnowCap[1], t.cardSnowCap[2], t.cardSnowCap[3], t.cardSnowCap[4])
+			card.snowCap:Show()
+		else
+			card.snowCap:Hide()
+		end
+	end
+	if card.nameText then
+		card.nameText:SetTextColor(t.cardNameColor[1], t.cardNameColor[2], t.cardNameColor[3])
+	end
+	if card.tagText then
+		card.tagText:SetTextColor(t.cardTagColor[1], t.cardTagColor[2], t.cardTagColor[3])
+	end
+	if card.subText then
+		card.subText:SetTextColor(t.cardSubColor[1], t.cardSubColor[2], t.cardSubColor[3])
+	end
+	if card.barBg then
+		card.barBg:SetColorTexture(t.barBg[1], t.barBg[2], t.barBg[3], t.barBg[4])
+	end
+	if card.barGloss then
+		if t.sheenTexture then
+			card.barGloss:SetTexture(t.sheenTexture)
+			card.barGloss:SetVertexColor(t.barGloss[1], t.barGloss[2], t.barGloss[3], t.barGloss[4])
+		else
+			card.barGloss:SetColorTexture(t.barGloss[1], t.barGloss[2], t.barGloss[3], t.barGloss[4])
+		end
+	end
+	if card.barSpark then
+		if t.glowTexture then
+			card.barSpark:SetTexture(t.glowTexture)
+			card.barSpark:SetVertexColor(t.barSpark[1], t.barSpark[2], t.barSpark[3], t.barSpark[4])
+		else
+			card.barSpark:SetColorTexture(t.barSpark[1], t.barSpark[2], t.barSpark[3], t.barSpark[4])
+		end
+	end
+end
 
 local function CreateCDCard(parent, cdType)
 	local meta = CD_META[cdType]
@@ -2442,10 +2690,22 @@ local function CreateCDCard(parent, cdType)
 	card:SetHeight(CARD_HEIGHT)
 
 	-- 小圆角卡片底板与边框
-	ApplyRoundedStyle(card, 10, 2, 0.11, 0.12, 0.17, 0.94, 0.32, 0.35, 0.44, 0.75)
+	ApplyRoundedStyle(card, 10, 2, 0.10, 0.11, 0.17, 0.94, 0.32, 0.36, 0.46, 0.78)
+
+	-- 卡片内部柔和光泽渐变
+	card.sheen = card:CreateTexture(nil, "ARTWORK", nil, -1)
+	card.sheen:SetPoint("TOPLEFT", card, "TOPLEFT", 3, -3)
+	card.sheen:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -3, 3)
+
+	-- 圣诞模式专属：卡片顶部有机微雪檐边
+	card.snowCap = card:CreateTexture(nil, "ARTWORK", nil, 2)
+	card.snowCap:SetPoint("TOPLEFT", card, "TOPLEFT", 2, -1)
+	card.snowCap:SetPoint("TOPRIGHT", card, "TOPRIGHT", -2, -1)
+	card.snowCap:SetHeight(6)
+	card.snowCap:Hide()
 
 	-- 左侧圆润内缩彩色状态条（不顶破圆角）
-	card.accentBar = card:CreateTexture(nil, "ARTWORK")
+	card.accentBar = card:CreateTexture(nil, "ARTWORK", nil, 1)
 	card.accentBar:SetPoint("TOPLEFT", card, "TOPLEFT", 4, -7)
 	card.accentBar:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 4, 7)
 	card.accentBar:SetWidth(3)
@@ -2453,7 +2713,7 @@ local function CreateCDCard(parent, cdType)
 
 	-- 小圆角图标框
 	card.iconBox = CreateRoundedFrame("Frame", nil, card)
-	card.iconBox:SetSize(38, 38)
+	card.iconBox:SetSize(40, 40)
 	card.iconBox:SetPoint("LEFT", card, "LEFT", 13, 0)
 	ApplyRoundedStyle(card.iconBox, 8, 2, 0.04, 0.04, 0.06, 0.95, 0.55, 0.48, 0.28, 0.85)
 
@@ -2465,7 +2725,7 @@ local function CreateCDCard(parent, cdType)
 
 	-- 名称
 	card.nameText = card:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-	card.nameText:SetPoint("TOPLEFT", card.iconBox, "TOPRIGHT", 10, -1)
+	card.nameText:SetPoint("TOPLEFT", card.iconBox, "TOPRIGHT", 11, -1)
 	SetFontSize(card.nameText, 13, "")
 	card.nameText:SetText(meta.label)
 	card.nameText:SetTextColor(0.98, 0.95, 0.88)
@@ -2475,7 +2735,7 @@ local function CreateCDCard(parent, cdType)
 	card.tagText:SetPoint("LEFT", card.nameText, "RIGHT", 6, 0)
 	SetFontSize(card.tagText, 10.5, "")
 	card.tagText:SetText(meta.tag)
-	card.tagText:SetTextColor(0.56, 0.60, 0.68)
+	card.tagText:SetTextColor(0.58, 0.63, 0.72)
 
 	-- 右侧主状态 / 剩余时间
 	card.timeText = card:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
@@ -2489,14 +2749,14 @@ local function CreateCDCard(parent, cdType)
 	card.subText:SetPoint("RIGHT", card, "RIGHT", -12, 0)
 	SetFontSize(card.subText, 11, "")
 	card.subText:SetJustifyH("LEFT")
-	card.subText:SetTextColor(0.62, 0.66, 0.74)
+	card.subText:SetTextColor(0.64, 0.69, 0.78)
 
-	-- 底部精致进度条
+	-- 底部流光进度条（带丝滑玻璃高光与圆形柔光前进端光斑）
 	card.barBg = card:CreateTexture(nil, "ARTWORK")
-	card.barBg:SetPoint("BOTTOMLEFT", card.iconBox, "BOTTOMRIGHT", 10, 0)
+	card.barBg:SetPoint("BOTTOMLEFT", card.iconBox, "BOTTOMRIGHT", 11, 0)
 	card.barBg:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -12, 10)
-	card.barBg:SetHeight(4)
-	card.barBg:SetColorTexture(0.04, 0.05, 0.08, 0.95)
+	card.barBg:SetHeight(6)
+	card.barBg:SetColorTexture(0.02, 0.03, 0.06, 0.90)
 
 	card.bar = CreateFrame("StatusBar", nil, card)
 	card.bar:SetAllPoints(card.barBg)
@@ -2505,9 +2765,24 @@ local function CreateCDCard(parent, cdType)
 	card.bar:SetValue(0)
 	card.bar:SetStatusBarColor(meta.accent[1], meta.accent[2], meta.accent[3], 0.95)
 
+	local fillTex = card.bar:GetStatusBarTexture()
+	if fillTex then
+		card.barGloss = card.bar:CreateTexture(nil, "OVERLAY")
+		card.barGloss:SetAllPoints(fillTex)
+		card.barGloss:SetColorTexture(1, 1, 1, 0.24)
+
+		card.barSpark = card.bar:CreateTexture(nil, "OVERLAY", nil, 2)
+		card.barSpark:SetSize(16, 16)
+		card.barSpark:SetPoint("CENTER", fillTex, "RIGHT", 0, 0)
+		card.barSpark:SetColorTexture(1, 0.96, 0.82, 0.90)
+		card.barSpark:Hide()
+	end
+
 	-- 悬停高亮与详细 Tooltip
 	card:SetScript("OnEnter", function(self)
-		self:SetRoundedBgColor(0.16, 0.18, 0.25, 0.98)
+		local t = GetTheme()
+		local hc = t and t.cardHoverBg or { 0.16, 0.18, 0.25, 0.98 }
+		self:SetRoundedBgColor(hc[1], hc[2], hc[3], hc[4])
 		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
 		GameTooltip:AddLine(meta.label, 1, 0.84, 0.28)
 		GameTooltip:AddLine(meta.desc, 0.72, 0.76, 0.84)
@@ -2528,7 +2803,9 @@ local function CreateCDCard(parent, cdType)
 		GameTooltip:Show()
 	end)
 	card:SetScript("OnLeave", function(self)
-		self:SetRoundedBgColor(0.11, 0.12, 0.17, 0.94)
+		local t = GetTheme()
+		local bg = t and t.cardBg or { 0.11, 0.12, 0.17, 0.94 }
+		self:SetRoundedBgColor(bg[1], bg[2], bg[3], bg[4])
 		GameTooltip:Hide()
 	end)
 
@@ -2553,7 +2830,158 @@ local function CreateCDCard(parent, cdType)
 		end
 	end)
 
+	local t = GetTheme()
+	if t then ApplyCardTheme(card, t) end
 	return card
+end
+
+local function ApplyStatusFrameTheme(f, t)
+	if not f or not t then return end
+
+	-- 外阴影与主面板
+	f.shadow:SetRoundedBgColor(t.shadowBg[1], t.shadowBg[2], t.shadowBg[3], t.shadowBg[4])
+	f.shadow:SetRoundedBorderColor(t.shadowBorder[1], t.shadowBorder[2], t.shadowBorder[3], t.shadowBorder[4])
+	f:SetRoundedBgColor(t.frameBg[1], t.frameBg[2], t.frameBg[3], t.frameBg[4])
+	f:SetRoundedBorderColor(t.frameBorder[1], t.frameBorder[2], t.frameBorder[3], t.frameBorder[4])
+
+	-- 自定义插画主底图 & 顶栏头图
+	if f.bgArt and t.bgTexture then
+		f.bgArt:SetTexture(t.bgTexture)
+		f.bgArt:SetAlpha(t.bgAlpha or 0.96)
+	end
+	if f.headerArt and t.headerTexture then
+		f.headerArt:SetTexture(t.headerTexture)
+		f.headerArt:SetAlpha(t.headerAlpha or 0.98)
+	end
+
+	-- 顶部内高光、顶栏柔罩与分隔线
+	f.innerRim:SetColorTexture(t.innerRim[1], t.innerRim[2], t.innerRim[3], t.innerRim[4])
+	SetVerticalGradient(f.headerBg,
+		t.headerGradTop[1], t.headerGradTop[2], t.headerGradTop[3], t.headerGradTop[4],
+		t.headerGradBot[1], t.headerGradBot[2], t.headerGradBot[3], t.headerGradBot[4])
+	f.headerLine:SetColorTexture(t.headerLine[1], t.headerLine[2], t.headerLine[3], t.headerLine[4])
+	f.headerLineGlow:SetColorTexture(t.headerLineGlow[1], t.headerLineGlow[2], t.headerLineGlow[3], t.headerLineGlow[4])
+
+	-- 子视图轻量上下文胶囊（仅在备品/任务页显示）
+	if f.viewBadge then
+		f.viewBadge:SetRoundedBgColor(t.badgeBg[1], t.badgeBg[2], t.badgeBg[3], t.badgeBg[4])
+		f.viewBadge:SetRoundedBorderColor(t.badgeBorder[1], t.badgeBorder[2], t.badgeBorder[3], t.badgeBorder[4])
+		f.viewBadge.text:SetTextColor(t.badgeTextColor[1], t.badgeTextColor[2], t.badgeTextColor[3])
+	end
+
+	-- 底部栏
+	f.footerBg:SetColorTexture(t.footerBg[1], t.footerBg[2], t.footerBg[3], t.footerBg[4])
+	f.footerLine:SetColorTexture(t.footerLine[1], t.footerLine[2], t.footerLine[3], t.footerLine[4])
+	f.hint:SetTextColor(t.hintColor[1], t.hintColor[2], t.hintColor[3])
+
+	-- 顶栏与子视图按钮配色
+	local btns = t.buttons
+	f.closeBtn:SetStyleColors(btns.close.bg, btns.close.hover, btns.close.bd, btns.close.txt)
+	f.settingsBtn:SetStyleColors(btns.settings.bg, btns.settings.hover, btns.settings.bd, btns.settings.txt)
+	f.prepBtn:SetStyleColors(btns.prep.bg, btns.prep.hover, btns.prep.bd, btns.prep.txt)
+	f.questBtn:SetStyleColors(btns.quest.bg, btns.quest.hover, btns.quest.bd, btns.quest.txt)
+	f.themeBtn:SetStyleColors(btns.theme.bg, btns.theme.hover, btns.theme.bd, btns.theme.txt)
+	f.themeBtn.label:SetText(L(t.switchKey))
+	f.themeBtn.tooltipText = L(t.switchTip)
+	f.themeBtn.tooltipSub = L(t.switchSub)
+
+	f.prepBuyAllBtn:SetStyleColors(btns.buyAll.bg, btns.buyAll.hover, btns.buyAll.bd, btns.buyAll.txt)
+	f.questRefreshBtn:SetStyleColors(btns.questRefresh.bg, btns.questRefresh.hover, btns.questRefresh.bd, btns.questRefresh.txt)
+	f.questSearchClear:SetStyleColors(btns.questClear.bg, btns.questClear.hover, btns.questClear.bd, btns.questClear.txt)
+
+	-- CD 卡片
+	for _, cdType in ipairs(CD_ORDER) do
+		ApplyCardTheme(f.cards[cdType], t)
+	end
+
+	-- 空专业占位卡
+	f.emptyCard:SetRoundedBgColor(t.emptyBg[1], t.emptyBg[2], t.emptyBg[3], t.emptyBg[4])
+	f.emptyCard:SetRoundedBorderColor(t.emptyBorder[1], t.emptyBorder[2], t.emptyBorder[3], t.emptyBorder[4])
+	f.emptyCard.title:SetTextColor(t.emptyTitleColor[1], t.emptyTitleColor[2], t.emptyTitleColor[3])
+	f.emptyCard.sub:SetTextColor(t.emptySubColor[1], t.emptySubColor[2], t.emptySubColor[3])
+
+	-- 多角色区
+	f.altDivider:SetColorTexture(t.altDivider[1], t.altDivider[2], t.altDivider[3], t.altDivider[4])
+	f.altTitle:SetTextColor(t.altTitleColor[1], t.altTitleColor[2], t.altTitleColor[3])
+
+	-- 出门备品区
+	f.prepTopTitle:SetTextColor(t.prepTitleColor[1], t.prepTitleColor[2], t.prepTitleColor[3])
+	f.prepSubDiv:SetColorTexture(t.prepSubDiv[1], t.prepSubDiv[2], t.prepSubDiv[3], t.prepSubDiv[4])
+	f.prepEssTitle:SetTextColor(t.prepEssTitleColor[1], t.prepEssTitleColor[2], t.prepEssTitleColor[3])
+	f.prepRaidTitle:SetTextColor(t.prepRaidTitleColor[1], t.prepRaidTitleColor[2], t.prepRaidTitleColor[3])
+	f.prepCampTitle:SetTextColor(t.prepCampTitleColor[1], t.prepCampTitleColor[2], t.prepCampTitleColor[3])
+	for _, c in ipairs(f.prepTopCards) do
+		ApplyCardTheme(c, t)
+	end
+
+	-- 任务视图区
+	f.questTitle:SetTextColor(t.questTitleColor[1], t.questTitleColor[2], t.questTitleColor[3])
+	f.questSummary:SetTextColor(t.questSummaryColor[1], t.questSummaryColor[2], t.questSummaryColor[3])
+	f.questSearchBg:SetRoundedBgColor(t.questSearchBg[1], t.questSearchBg[2], t.questSearchBg[3], t.questSearchBg[4])
+	f.questSearchBg:SetRoundedBorderColor(t.questSearchBorder[1], t.questSearchBorder[2], t.questSearchBorder[3], t.questSearchBorder[4])
+	for _, mr in ipairs(f.questMapRows or {}) do
+		mr.bg:SetColorTexture(t.questMapRowBg[1], t.questMapRowBg[2], t.questMapRowBg[3], t.questMapRowBg[4])
+		mr.left:SetTextColor(t.questMapLeft[1], t.questMapLeft[2], t.questMapLeft[3])
+		mr.right:SetTextColor(t.questMapRight[1], t.questMapRight[2], t.questMapRight[3])
+	end
+	if f.questBackRow then
+		f.questBackRow.bg:SetColorTexture(t.questBackBg[1], t.questBackBg[2], t.questBackBg[3], t.questBackBg[4])
+		f.questBackRow.left:SetTextColor(t.questBackText[1], t.questBackText[2], t.questBackText[3])
+	end
+
+	-- 设置菜单
+	ApplySettingsMenuTheme(f, t)
+
+	-- 经典四角折角 vs 圣诞彩灯飘雪冬青装饰
+	if f.classicDecor then
+		f.classicDecor:SetShown(not t.festive)
+		f.classicDecor:SetCornerColor(t.cornerColor[1], t.cornerColor[2], t.cornerColor[3], t.cornerColor[4])
+	end
+	if f.xmasDecor then
+		f.xmasDecor:SetShown(t.festive)
+	end
+end
+
+local ApplyMinimapButtonTheme
+
+ApplyTheme = function()
+	local t = GetTheme()
+	if not t then return end
+	if TransmuteCDStatusFrame then
+		TransmuteCDStatusFrame._questSig = nil
+		ApplyStatusFrameTheme(TransmuteCDStatusFrame, t)
+		UpdateStatusFrame()
+	end
+	if TransmuteCDAlertPopup then
+		ApplyPopupTheme(TransmuteCDAlertPopup, t)
+		if TransmuteCDAlertPopup:IsShown() then
+			UpdateAlertPopup()
+		end
+	end
+	if ApplyMinimapButtonTheme then
+		ApplyMinimapButtonTheme(t)
+	end
+	if RefreshOptionsPanel then
+		RefreshOptionsPanel()
+	end
+end
+
+SwitchTheme = function(targetId, silent)
+	local s = GetSettings()
+	local newId = targetId
+	if not newId or not (ns.Themes and ns.Themes.DATA[newId]) then
+		newId = ns.Themes and ns.Themes.NextId(s.theme) or "classic"
+	end
+	s.theme = newId
+	ApplyTheme()
+	if not silent then
+		local name = (ns.Themes and ns.Themes.GetName(newId)) or newId
+		local badge = (newId == "christmas") and ("|cff52ff94★ " .. name .. "|r") or ("|cffffd154" .. name .. "|r")
+		print(string.format(L("|cffffd154[转化CD]|r 已切换界面皮肤为：%s（点顶栏按钮、设置菜单或输入 /tcd skin 可随时切换）"), badge))
+		if s.soundEnabled then
+			PlaySoundOnce("ready")
+		end
+	end
 end
 
 local function CreateStatusFrame()
@@ -2583,136 +3011,146 @@ local function CreateStatusFrame()
 		GetSettings().pos = { point = point, relPoint = relPoint, x = x, y = y }
 	end)
 
-	-- 小圆角外阴影
+	-- 柔光暗璃外阴影
 	f.shadow = CreateRoundedFrame("Frame", nil, f)
 	f.shadow:SetFrameLevel(math.max(1, f:GetFrameLevel() - 1))
-	f.shadow:SetPoint("TOPLEFT", f, "TOPLEFT", -4, 4)
-	f.shadow:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 4, -4)
-	ApplyRoundedStyle(f.shadow, 14, 4, 0, 0, 0, 0.52, 0, 0, 0, 0.62)
+	f.shadow:SetPoint("TOPLEFT", f, "TOPLEFT", -6, 6)
+	f.shadow:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 6, -6)
+	ApplyRoundedStyle(f.shadow, 14, 4, 0, 0, 0, 0.50, 0, 0, 0, 0.28)
 
-	-- 黑曜石小圆角主面板 + 鎏金圆角边框
-	ApplyRoundedStyle(f, 13, 3, 0.06, 0.07, 0.11, 0.96, 0.84, 0.66, 0.26, 0.90)
+	-- 现代极细微光边框主面板
+	ApplyRoundedStyle(f, 13, 3, 0.04, 0.05, 0.09, 0.94, 0.92, 0.74, 0.32, 0.78)
 
-	-- 顶栏柔和渐变光泽（内缩在圆角内）
+	-- 全幅自定义插画背景（黑曜星穹 / 冬幕雪夜松林）
+	f.bgArt = f:CreateTexture(nil, "BACKGROUND", nil, -4)
+	f.bgArt:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+	f.bgArt:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -1, 1)
+
+	-- 顶栏全幅自定义插画头图（炼金星盘 / 霜松彩球）
+	f.headerArt = f:CreateTexture(nil, "BACKGROUND", nil, -3)
+	f.headerArt:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+	f.headerArt:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -1)
+	f.headerArt:SetHeight(HEADER_HEIGHT - 1)
+
+	-- 顶栏柔和氛围渐变柔罩
 	f.headerBg = f:CreateTexture(nil, "ARTWORK", nil, -1)
-	f.headerBg:SetPoint("TOPLEFT", f, "TOPLEFT", 4, -4)
-	f.headerBg:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -4)
-	f.headerBg:SetHeight(HEADER_HEIGHT - 4)
-	SetVerticalGradient(f.headerBg, 0.14, 0.13, 0.20, 0.72, 0.06, 0.07, 0.11, 0.0)
+	f.headerBg:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+	f.headerBg:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -1)
+	f.headerBg:SetHeight(HEADER_HEIGHT - 1)
+	SetVerticalGradient(f.headerBg, 0.14, 0.13, 0.24, 0.22, 0.04, 0.05, 0.09, 0.36)
 
-	-- 顶栏底部分隔金线
+	-- 顶部内高光发丝线
+	f.innerRim = f:CreateTexture(nil, "ARTWORK", nil, 1)
+	f.innerRim:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+	f.innerRim:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -1)
+	f.innerRim:SetHeight(1)
+
+	-- 顶栏底部分隔流光线
 	f.headerLine = f:CreateTexture(nil, "ARTWORK")
-	f.headerLine:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -HEADER_HEIGHT)
-	f.headerLine:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -HEADER_HEIGHT)
+	f.headerLine:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -HEADER_HEIGHT)
+	f.headerLine:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -HEADER_HEIGHT)
 	f.headerLine:SetHeight(1)
-	f.headerLine:SetColorTexture(0.85, 0.68, 0.26, 0.42)
+	f.headerLine:SetColorTexture(0.92, 0.74, 0.30, 0.48)
 
-	-- 徽章图标（小圆角框）
-	f.emblemBox = CreateRoundedFrame("Frame", nil, f)
-	f.emblemBox:SetSize(28, 28)
-	f.emblemBox:SetPoint("TOPLEFT", f, "TOPLEFT", 13, -11)
-	ApplyRoundedStyle(f.emblemBox, 7, 1, 0.04, 0.04, 0.06, 0.9, 0.85, 0.68, 0.26, 0.85)
+	f.headerLineGlow = f:CreateTexture(nil, "ARTWORK", nil, 2)
+	f.headerLineGlow:SetPoint("CENTER", f.headerLine, "CENTER", 0, 0)
+	f.headerLineGlow:SetSize(180, 1.5)
 
-	f.emblem = f.emblemBox:CreateTexture(nil, "OVERLAY")
-	f.emblem:SetPoint("TOPLEFT", f.emblemBox, "TOPLEFT", 2, -2)
-	f.emblem:SetPoint("BOTTOMRIGHT", f.emblemBox, "BOTTOMRIGHT", -2, 2)
-	f.emblem:SetTexture("Interface\\Icons\\INV_Misc_StoneTablet_05")
-	f.emblem:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-
-	-- 标题与角色名
-	f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-	f.title:SetPoint("TOPLEFT", f.emblemBox, "TOPRIGHT", 8, -1)
-	SetFontSize(f.title, 13, "")
-	f.title:SetText(L("转化 & 潜心研究 CD"))
-	f.title:SetTextColor(1.0, 0.84, 0.34)
-
-	f.charName = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	f.charName:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -2)
-	SetFontSize(f.charName, 10.5, "")
-	f.charName:SetTextColor(0.68, 0.75, 0.86)
-
-	-- 顶栏右侧小圆角彩色功能按钮（小字号 + 各自独立配色底色）
-	f.closeBtn = CreateStyledButton(f, 22, 21, "×", {
-		bg = { 0.36, 0.11, 0.14, 0.92 },
-		hover = { 0.56, 0.17, 0.21, 1.0 },
-		bd = { 0.90, 0.38, 0.40, 0.82 },
-		txt = { 1.0, 0.86, 0.86 },
-		fontSize = 11,
-	})
-	f.closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -11, -14)
+	-- 顶栏右侧精致玻璃胶囊按钮（右→左：[×] [设置] [备品] [任务] [圣诞/暗金]）
+	f.closeBtn = CreateStyledButton(f, 22, 22, "×", { fontSize = 11 })
+	f.closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -17)
 	f.closeBtn.tooltipText = L("隐藏面板")
 	f.closeBtn.tooltipSub = L("也可以右键点击面板快速隐藏")
 	f.closeBtn:SetScript("OnClick", function() ToggleFrame() end)
 
-	f.soundBtn = CreateStyledButton(f, 38, 21, L("音效"), {
-		bg = SOUND_BTN_ON.bg,
-		hover = SOUND_BTN_ON.hover,
-		bd = SOUND_BTN_ON.bd,
-		txt = SOUND_BTN_ON.txt,
-		fontSize = 10,
-	})
-	f.soundBtn:SetPoint("RIGHT", f.closeBtn, "LEFT", -5, 0)
-	f.soundBtn.tooltipText = L("报警音效开关")
-	f.soundBtn.tooltipSub = L("点击切换冷却2分钟预警与就绪时的声音报警")
-	f.soundBtn:SetScript("OnClick", function()
-		local s = GetSettings()
-		s.soundEnabled = not s.soundEnabled
-		UpdateStatusFrame()
-		if s.soundEnabled then
-			PlaySoundOnce("ready")
-		end
+	f.settingsBtn = CreateStyledButton(f, 42, 22, L("设置"), { fontSize = 10 })
+	f.settingsBtn:SetPoint("RIGHT", f.closeBtn, "LEFT", -4, 0)
+	f.settingsBtn.tooltipText = L("设置菜单")
+	f.settingsBtn.tooltipSub = L("多角色总览、测试弹窗、音效开关与完整设置页")
+	f.settingsBtn:SetScript("OnClick", function()
+		ToggleSettingsMenu(f)
 	end)
 
-	f.testBtn = CreateStyledButton(f, 38, 21, L("测试"), {
-		bg = { 0.38, 0.27, 0.08, 0.94 },
-		hover = { 0.54, 0.38, 0.12, 1.0 },
-		bd = { 0.96, 0.76, 0.26, 0.88 },
-		txt = { 1.0, 0.93, 0.74 },
-		fontSize = 10,
-	})
-	f.testBtn:SetPoint("RIGHT", f.soundBtn, "LEFT", -5, 0)
-	f.testBtn.tooltipText = L("测试 2 分钟预警弹窗")
-	f.testBtn.tooltipSub = L("立即预览弹窗效果并试听报警音效")
-	f.testBtn:SetScript("OnClick", function()
-		PlayAlertSound("warning")
-		ShowAlertPopup(GetCharKey(), "research", "pre", 119)
-	end)
-
-	f.altsBtn = CreateStyledButton(f, 44, 21, L("多角色"), {
-		bg = { 0.26, 0.16, 0.42, 0.94 },
-		hover = { 0.38, 0.24, 0.58, 1.0 },
-		bd = { 0.72, 0.54, 0.98, 0.88 },
-		txt = { 0.92, 0.86, 1.0 },
-		fontSize = 10,
-	})
-	f.altsBtn:SetPoint("RIGHT", f.testBtn, "LEFT", -4, 0)
-	f.altsBtn.tooltipText = L("展开 / 收起多角色总览")
-	f.altsBtn.tooltipSub = L("查看本账号下其他角色的冷却进度")
-	f.altsBtn:SetScript("OnClick", function()
-		if f.activeTab == "prep" then
-			f.activeTab = "cd"
-		else
-			local s = GetSettings()
-			s.showAlts = not s.showAlts
-		end
-		UpdateStatusFrame()
-	end)
-
-	f.prepBtn = CreateStyledButton(f, 36, 21, L("备品"), {
-		bg = { 0.08, 0.32, 0.21, 0.94 },
-		hover = { 0.13, 0.46, 0.30, 1.0 },
-		bd = { 0.28, 0.88, 0.56, 0.88 },
-		txt = { 0.84, 1.0, 0.90 },
-		fontSize = 10,
-	})
-	f.prepBtn:SetPoint("RIGHT", f.altsBtn, "LEFT", -4, 0)
+	f.prepBtn = CreateStyledButton(f, 38, 22, L("备品"), { fontSize = 10 })
+	f.prepBtn:SetPoint("RIGHT", f.settingsBtn, "LEFT", -4, 0)
 	f.prepBtn.tooltipText = L("出门备品 & 拍卖行性价比 Top 3")
 	f.prepBtn.tooltipSub = L("按当前职业、等级、已学专业检查背包并推荐无冲突高性价比消耗品")
 	f.prepBtn:SetScript("OnClick", function()
 		f.activeTab = (f.activeTab == "prep") and "cd" or "prep"
 		UpdateStatusFrame()
 	end)
+
+	f.questBtn = CreateStyledButton(f, 44, 22, L("任务"), { fontSize = 10 })
+	f.questBtn:SetPoint("RIGHT", f.prepBtn, "LEFT", -4, 0)
+	f.questBtn.tooltipText = L("任务物品：各地图要买的任务物品清单")
+	f.questBtn.tooltipSub = L("汇总全艾泽拉斯需要从拍卖行购买的任务物品，按地图等级从高到低排列；点进地图查看该地图要买哪些物品、对应哪个任务与当前价格")
+	f.questBtn:SetScript("OnClick", function()
+		if f.activeTab == "quest" then
+			f.activeTab = "cd"
+		else
+			f.activeTab = "quest"
+			f._questSelectedKey = nil
+			f._questNeedsScrollReset = true
+			if f._questClearFilter then f._questClearFilter() end
+			if ns.QuestAdvisor then ns.QuestAdvisor.Invalidate(false) end
+		end
+		UpdateStatusFrame()
+	end)
+
+	f.themeBtn = CreateStyledButton(f, 38, 22, L("圣诞"), { fontSize = 10 })
+	f.themeBtn:SetPoint("RIGHT", f.questBtn, "LEFT", -4, 0)
+	f.themeBtn:SetScript("OnClick", function(self)
+		SwitchTheme()
+		if GameTooltip:IsOwned(self) and self.tooltipText then
+			GameTooltip:SetOwner(self, "ANCHOR_TOP")
+			GameTooltip:SetText(self.tooltipText, 1, 0.86, 0.35)
+			if self.tooltipSub then
+				GameTooltip:AddLine(self.tooltipSub, 0.8, 0.82, 0.88, true)
+			end
+			GameTooltip:Show()
+		end
+	end)
 	f.activeTab = "cd"
+
+	-- 左侧极简留白给精美插画展示（主 CD 视图完全隐藏文字，仅在备品/任务页轻巧浮现小标签）
+	f.viewBadge = CreateRoundedFrame("Frame", nil, f)
+	f.viewBadge:SetHeight(20)
+	f.viewBadge:SetPoint("BOTTOMLEFT", f, "TOPLEFT", 14, -(HEADER_HEIGHT - 8))
+	ApplyRoundedStyle(f.viewBadge, 6, 1, 0.06, 0.08, 0.14, 0.78, 0.92, 0.74, 0.32, 0.65)
+	f.viewBadge.text = f.viewBadge:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.viewBadge.text:SetPoint("CENTER", f.viewBadge, "CENTER", 0, 0)
+	SetFontSize(f.viewBadge.text, 10, "")
+	f.viewBadge:Hide()
+
+	-- 顶栏左侧透明拖动与悬停提示区（不遮挡插画，悬停可看当前角色与拖动提示）
+	f.headerDrag = CreateFrame("Frame", nil, f)
+	f.headerDrag:SetPoint("TOPLEFT", f, "TOPLEFT", 2, -2)
+	f.headerDrag:SetPoint("BOTTOMRIGHT", f.themeBtn, "BOTTOMLEFT", -6, -(HEADER_HEIGHT - 40))
+	f.headerDrag:EnableMouse(true)
+	f.headerDrag:RegisterForDrag("LeftButton")
+	f.headerDrag:SetScript("OnDragStart", function() f:StartMoving() end)
+	f.headerDrag:SetScript("OnDragStop", function()
+		f:StopMovingOrSizing()
+		local point, _, relPoint, x, y = f:GetPoint()
+		GetSettings().pos = { point = point, relPoint = relPoint, x = x, y = y }
+	end)
+	f.headerDrag:SetScript("OnMouseDown", function(_, button)
+		if button == "RightButton" then ToggleFrame() end
+	end)
+	f.headerDrag:SetScript("OnEnter", function(self)
+		local curKey = GetCharKey() or ""
+		local who = CharDisplayName(curKey)
+		GameTooltip:SetOwner(self, "ANCHOR_TOPLEFT")
+		GameTooltip:AddLine(L("TransmuteCD · 健忘助手") .. " v" .. ADDON_VERSION, 1, 0.86, 0.38)
+		if who and who ~= "" then
+			GameTooltip:AddLine(who, 0.78, 0.86, 0.96)
+		end
+		GameTooltip:AddLine(L("左键拖动移动位置 · 右键快速隐藏"), 0.62, 0.68, 0.78)
+		GameTooltip:Show()
+	end)
+	f.headerDrag:SetScript("OnLeave", function()
+		GameTooltip:Hide()
+	end)
 
 	-- 所有 CD 监控卡片（运行时按当前角色拥有的专业动态排布，未学习的不显示）
 	f.cards = {}
@@ -2810,6 +3248,16 @@ local function CreateStatusFrame()
 		local c = CreateRoundedFrame("Frame", nil, f.prepBox)
 		local rc = RANK_COLORS[i]
 		ApplyRoundedStyle(c, 9, 2, 0.10, 0.11, 0.16, 0.94, rc[1] * 0.72, rc[2] * 0.72, rc[3] * 0.72, 0.72)
+
+		c.sheen = c:CreateTexture(nil, "ARTWORK", nil, -1)
+		c.sheen:SetPoint("TOPLEFT", c, "TOPLEFT", 3, -3)
+		c.sheen:SetPoint("BOTTOMRIGHT", c, "BOTTOMRIGHT", -3, 3)
+
+		c.snowCap = c:CreateTexture(nil, "ARTWORK", nil, 2)
+		c.snowCap:SetPoint("TOPLEFT", c, "TOPLEFT", 2, -1)
+		c.snowCap:SetPoint("TOPRIGHT", c, "TOPRIGHT", -2, -1)
+		c.snowCap:SetHeight(6)
+		c.snowCap:Hide()
 
 		c.slotHeader = c:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 		c.slotHeader:SetPoint("TOPLEFT", c, "TOPLEFT", 9, -6)
@@ -2926,25 +3374,164 @@ local function CreateStatusFrame()
 
 	f.prepRows = {}
 
-	-- 底部提示栏（小字号 + 严格限定左右边距，永不超出框体；左侧留给增益报警按钮）
+	-- 任务物品按地图统计视图（2.8.0）：固定标题栏 + 可滚动列表
+	f.questView = CreateFrame("Frame", nil, f)
+	f.questView:SetPoint("TOPLEFT", f, "TOPLEFT", 12, topY)
+	f.questView:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, topY)
+	f.questView:Hide()
+
+	f.questTitle = f.questView:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.questTitle:SetPoint("TOPLEFT", f.questView, "TOPLEFT", 2, 0)
+	SetFontSize(f.questTitle, 11, "")
+	f.questTitle:SetText(L("◆ 任务物品购买清单（实时AH价）"))
+	f.questTitle:SetTextColor(1.0, 0.84, 0.34)
+
+	f.questRefreshBtn = CreateStyledButton(f.questView, 40, 17, L("刷新"), {
+		bg = { 0.14, 0.24, 0.36, 0.94 },
+		hover = { 0.20, 0.34, 0.50, 1.0 },
+		bd = { 0.42, 0.70, 0.94, 0.86 },
+		txt = { 0.86, 0.95, 1.0 },
+		fontSize = 9.5,
+	})
+	f.questRefreshBtn:SetPoint("TOPRIGHT", f.questView, "TOPRIGHT", 0, 2)
+	f.questRefreshBtn.tooltipText = L("重新读取拍卖行价格与背包数量")
+	f.questRefreshBtn.tooltipSub = L("Auctionator 有新扫描价格后点一下，可购清单与合计会立即更新")
+	f.questRefreshBtn:SetScript("OnClick", function()
+		if ns.QuestAdvisor then ns.QuestAdvisor.Invalidate(true) end
+		UpdateStatusFrame()
+	end)
+
+	f.questAHBadge = f.questView:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.questAHBadge:SetPoint("RIGHT", f.questRefreshBtn, "LEFT", -6, 0)
+	SetFontSize(f.questAHBadge, 9.5, "")
+
+	-- 搜索框：按地图 / 任务 / 物品名筛选，默认显示全部地图
+	f.questFilter = ""
+	f.questFilterRaw = ""
+	f.questSearchBg = CreateRoundedFrame("Frame", nil, f.questView)
+	f.questSearchBg:SetPoint("TOPLEFT", f.questView, "TOPLEFT", 0, -18)
+	f.questSearchBg:SetPoint("TOPRIGHT", f.questView, "TOPRIGHT", -26, -18)
+	f.questSearchBg:SetHeight(21)
+	ApplyRoundedStyle(f.questSearchBg, 6, 1, 0.04, 0.05, 0.09, 0.94, 0.34, 0.42, 0.56, 0.88)
+
+	f.questSearch = CreateFrame("EditBox", nil, f.questSearchBg)
+	f.questSearch:SetPoint("TOPLEFT", f.questSearchBg, "TOPLEFT", 8, -1)
+	f.questSearch:SetPoint("BOTTOMRIGHT", f.questSearchBg, "BOTTOMRIGHT", -8, 1)
+	f.questSearch:SetAutoFocus(false)
+	f.questSearch:SetMaxLetters(40)
+	f.questSearch:EnableMouse(true)
+	f.questSearch:SetScript("OnMouseDown", function(self) self:SetFocus() end)
+	f.questSearch:SetFontObject(GameFontNormalSmall)
+	SetFontSize(f.questSearch, 10, "")
+	f.questSearch:SetText("")
+	f.questSearch:SetTextColor(0.95, 0.96, 1.0)
+	if f.questSearch.SetTextInsets then f.questSearch:SetTextInsets(0, 0, 0, 0) end
+
+	f.questSearchHint = f.questSearchBg:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.questSearchHint:SetPoint("LEFT", f.questSearchBg, "LEFT", 8, 0)
+	SetFontSize(f.questSearchHint, 9.5, "")
+	f.questSearchHint:SetText(L("搜索地图 / 任务 / 物品名…"))
+	f.questSearchHint:SetTextColor(0.48, 0.54, 0.64)
+
+	f.questSearchClear = CreateStyledButton(f.questView, 20, 21, "×", {
+		bg = { 0.16, 0.18, 0.26, 0.92 },
+		hover = { 0.28, 0.30, 0.42, 1.0 },
+		bd = { 0.46, 0.52, 0.68, 0.82 },
+		txt = { 0.86, 0.90, 1.0 },
+		fontSize = 10.5,
+	})
+	f.questSearchClear:SetPoint("TOPRIGHT", f.questView, "TOPRIGHT", 0, -18)
+	f.questSearchClear.tooltipText = L("清空搜索")
+	f.questSearchClear.tooltipSub = L("恢复显示全部地图")
+	f.questSearchClear:SetScript("OnClick", function()
+		if f._questClearFilter then f._questClearFilter() end
+		UpdateStatusFrame()
+	end)
+
+	f.questSearch:SetScript("OnTextChanged", function(self)
+		if f._questFilterUpdating then return end
+		local raw = self:GetText() or ""
+		local txt = raw:gsub("^%s+", ""):gsub("%s+$", "")
+		f.questFilterRaw = txt
+		f.questFilter = txt:lower()
+		if f.questSearchHint then
+			if raw == "" then f.questSearchHint:Show() else f.questSearchHint:Hide() end
+		end
+		UpdateStatusFrame()
+	end)
+	f.questSearch:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+	f.questSearch:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+
+	f._questClearFilter = function()
+		if f.questSearch then f.questSearch:ClearFocus() end
+		f._questFilterUpdating = true
+		if f.questSearch then f.questSearch:SetText("") end
+		f._questFilterUpdating = false
+		f.questFilterRaw = ""
+		f.questFilter = ""
+		if f.questSearchHint then f.questSearchHint:Show() end
+	end
+
+	-- 点地图行：进入该地图的购买清单（只显示要买的）；详情里点「返回全部地图」回到地图列表
+	f._questOpenMap = function(mapKey)
+		f._questSelectedKey = mapKey
+		if f._questClearFilter then f._questClearFilter() end
+		f._questNeedsScrollReset = true
+		UpdateStatusFrame()
+	end
+	f._questBackToMaps = function()
+		f._questSelectedKey = nil
+		if f._questClearFilter then f._questClearFilter() end
+		f._questNeedsScrollReset = true
+		UpdateStatusFrame()
+	end
+
+	f.questSummary = f.questView:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	f.questSummary:SetPoint("TOPLEFT", f.questView, "TOPLEFT", 2, -43)
+	f.questSummary:SetPoint("RIGHT", f.questView, "RIGHT", -2, 0)
+	SetFontSize(f.questSummary, 10, "")
+	f.questSummary:SetJustifyH("LEFT")
+	f.questSummary:SetTextColor(0.62, 0.70, 0.82)
+
+	f.questScroll = CreateFrame("ScrollFrame", nil, f.questView)
+	f.questScroll:SetPoint("TOPLEFT", f.questView, "TOPLEFT", 0, -QUEST_HEADER_H)
+	f.questScroll:SetPoint("TOPRIGHT", f.questView, "TOPRIGHT", 0, -QUEST_HEADER_H)
+	f.questScroll:EnableMouseWheel(true)
+	f.questScroll:SetScript("OnMouseWheel", function(_, delta)
+		if f._questScrollBy then f._questScrollBy(delta) end
+	end)
+
+	f.questBox = CreateFrame("Frame", nil, f.questScroll)
+	f.questBox:SetSize(FRAME_WIDTH - 24, 100)
+	f.questScroll:SetScrollChild(f.questBox)
+	f.questBox:EnableMouseWheel(true)
+	f.questBox:SetScript("OnMouseWheel", function(_, delta)
+		if f._questScrollBy then f._questScrollBy(delta) end
+	end)
+
+	-- 底部质感底栏与提示
+	f.footerBg = f:CreateTexture(nil, "ARTWORK", nil, -1)
+	f.footerBg:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 4, 4)
+	f.footerBg:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -4, 4)
+	f.footerBg:SetHeight(FOOTER_HEIGHT - 2)
+
+	f.footerLine = f:CreateTexture(nil, "ARTWORK", nil, 0)
+	f.footerLine:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, FOOTER_HEIGHT + 2)
+	f.footerLine:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, FOOTER_HEIGHT + 2)
+	f.footerLine:SetHeight(1)
+
 	f.hint = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	f.hint:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 118, 11)
-	f.hint:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 11)
+	f.hint:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 112, 13)
+	f.hint:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 13)
 	f.hint:SetJustifyH("CENTER")
 	SetFontSize(f.hint, 9.5, "")
 	f.hint:SetText(L("冷却前2分钟弹窗+音效报警 · Shift+左键手动记录 · 右键隐藏"))
-	f.hint:SetTextColor(0.56, 0.61, 0.70)
+	f.hint:SetTextColor(0.56, 0.62, 0.72)
 
 	-- 左下角：战斗中缺增益报警开关按钮（留出边距、加高加宽 + 描边字，更醒目）
-	f.buffBtn = CreateStyledButton(f, 92, 24, L("增益报警:关"), {
-		bg = BUFF_BTN_OFF.bg,
-		hover = BUFF_BTN_OFF.hover,
-		bd = BUFF_BTN_OFF.bd,
-		txt = BUFF_BTN_OFF.txt,
-		fontSize = 11,
-	})
+	f.buffBtn = CreateStyledButton(f, 92, 24, L("增益报警:关"), { fontSize = 11 })
 	SetFontSize(f.buffBtn.label, 11, "OUTLINE")
-	f.buffBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 11)
+	f.buffBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 10)
 	f.buffBtn.tooltipText = L("战斗缺增益报警：已关闭（点击开启）")
 	f.buffBtn.tooltipSub = L("开启后：战斗中缺少光环 / 怒吼 / 毒药等关键增益时弹字并响铃（默认关闭）")
 	f.buffBtn:SetScript("OnClick", function()
@@ -2960,11 +3547,33 @@ local function CreateStatusFrame()
 		end
 	end)
 
+	-- 经典四角鎏金角花 & 圣诞冰晶旋转飘雪 / 柔光彩灯 / 精绘冬青装饰
+	if ns.Themes then
+		f.classicDecor = ns.Themes.AttachClassicDecor(f, { cornerSize = 22, inset = 2 })
+		f.xmasDecor = ns.Themes.AttachChristmasDecor(f, {
+			width = FRAME_WIDTH,
+			flakeCount = 24,
+			bulbCount = 10,
+			hollySize = 32,
+		})
+	end
+
+	f:SetScript("OnHide", function()
+		HideSettingsMenu(f)
+		f._questSelectedKey = nil
+		if f.questSearch and f.questSearch.HasFocus and f.questSearch:HasFocus() then
+			f.questSearch:ClearFocus()
+		end
+	end)
+
 	f:SetScript("OnMouseDown", function(self, button)
 		if button == "RightButton" then
 			ToggleFrame()
 		end
 	end)
+
+	local t = GetTheme()
+	if t then ApplyStatusFrameTheme(f, t) end
 
 	-- 上线 / 重载时是否默认打开主面板（可在 ESC → 插件 → TransmuteCD 里关掉）
 	if GetSettings().showOnLogin == false then
@@ -2979,19 +3588,21 @@ local function AcquirePrepRow(f, idx)
 	if not f.prepRows[idx] then
 		local r = CreateFrame("Button", nil, f.prepBox)
 		r:SetHeight(18)
+		r.bg = r:CreateTexture(nil, "BACKGROUND")
+		r.bg:SetAllPoints(r)
 		r.left = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		r.left:SetPoint("LEFT", r, "LEFT", 4, 0)
+		r.left:SetPoint("LEFT", r, "LEFT", 5, 0)
 		SetFontSize(r.left, 10.5, "")
 		r.left:SetJustifyH("LEFT")
 
 		r.right = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		r.right:SetPoint("RIGHT", r, "RIGHT", -4, 0)
+		r.right:SetPoint("RIGHT", r, "RIGHT", -5, 0)
 		SetFontSize(r.right, 10.5, "")
 		r.right:SetJustifyH("RIGHT")
 
 		r.hl = r:CreateTexture(nil, "HIGHLIGHT")
 		r.hl:SetAllPoints(r)
-		r.hl:SetColorTexture(1, 1, 1, 0.06)
+		r.hl:SetColorTexture(1, 1, 1, 0.08)
 
 		r:SetScript("OnClick", function(self)
 			if self._searchName and ns.PrepAdvisor then
@@ -3017,14 +3628,16 @@ local function AcquireRaidRow(f, idx)
 	if not f.prepRaidRows[idx] then
 		local r = CreateFrame("Button", nil, f.prepBox)
 		r:SetHeight(26)
+		r.bg = r:CreateTexture(nil, "BACKGROUND")
+		r.bg:SetAllPoints(r)
 
 		r.top = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		r.top:SetPoint("TOPLEFT", r, "TOPLEFT", 4, -2)
+		r.top:SetPoint("TOPLEFT", r, "TOPLEFT", 5, -2)
 		SetFontSize(r.top, 10.5, "")
 		r.top:SetJustifyH("LEFT")
 
 		r.status = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-		r.status:SetPoint("TOPRIGHT", r, "TOPRIGHT", -4, -2)
+		r.status:SetPoint("TOPRIGHT", r, "TOPRIGHT", -5, -2)
 		SetFontSize(r.status, 10.5, "")
 		r.status:SetJustifyH("RIGHT")
 
@@ -3035,7 +3648,7 @@ local function AcquireRaidRow(f, idx)
 
 		r.hl = r:CreateTexture(nil, "HIGHLIGHT")
 		r.hl:SetAllPoints(r)
-		r.hl:SetColorTexture(1, 1, 1, 0.06)
+		r.hl:SetColorTexture(1, 1, 1, 0.08)
 
 		r:SetScript("OnClick", function(self)
 			if self._searchName and ns.PrepAdvisor then
@@ -3049,13 +3662,40 @@ local function AcquireRaidRow(f, idx)
 	return f.prepRaidRows[idx]
 end
 
+-- 调整主面板高度时保持顶边不动（面板默认锚在 CENTER，直接 SetHeight 会上下一起跳）
+local function ResizeStatusFrame(f, newH)
+	local oldH = f:GetHeight() or 0
+	if math.abs(oldH - newH) < 0.5 then return end
+	local point, relTo, relPoint, x, y = f:GetPoint(1)
+	f:SetHeight(newH)
+	if not point or relTo ~= UIParent then return end
+	local dy = 0
+	if point == "CENTER" then
+		dy = (oldH - newH) / 2
+	elseif point == "BOTTOM" or point == "BOTTOMLEFT" or point == "BOTTOMRIGHT" then
+		dy = oldH - newH
+	elseif point == "LEFT" or point == "RIGHT" then
+		dy = (oldH - newH) / 2
+	end
+	if dy ~= 0 then
+		f:SetPoint(point, UIParent, relPoint or point, x or 0, (y or 0) + dy)
+	end
+end
+
 local function UpdatePrepView(f)
 	local Prep = ns.PrepAdvisor
 	if not Prep then return end
 	local res = Prep.Evaluate()
+	local t = GetTheme()
+	local prefix = (t and t.titlePrefix) or ""
 
-	f.title:SetText(string.format(L("出门备品 · %s Lv.%d"), res.classLabel, res.level))
+	if f.viewBadge then
+		f.viewBadge.text:SetText(string.format("%s Lv.%d", res.classLabel, res.level))
+		f.viewBadge:SetWidth(math.max(68, (f.viewBadge.text:GetStringWidth() or 56) + 18))
+		f.viewBadge:Show()
+	end
 	f.prepBtn.label:SetText(L("返回"))
+	f.questBtn.label:SetText(L("任务"))
 	f.prepAHBadge:SetText(res.hasAH and L("|cff34eb7aAH已联动|r") or L("|cff7a8090未连AH|r"))
 	f.hint:SetText(L("拍卖行开启时点击任意项一键搜购 · 仅提示已学专业设施 · 右键隐藏"))
 
@@ -3125,6 +3765,9 @@ local function UpdatePrepView(f)
 
 	for _, r in ipairs(f.prepRows) do r:Hide() end
 	local rowIdx = 0
+	local evenBg = t and t.prepRowEvenBg or { 1, 1, 1, 0.028 }
+	local oddBg  = t and t.prepRowOddBg  or { 0, 0, 0, 0 }
+	local hlCol  = t and t.prepRowHighlight or { 1, 1, 1, 0.08 }
 
 	-- 2. 必备补给（红瓶/蓝瓶/绷带/职业耗材）
 	f.prepEssTitle:ClearAllPoints()
@@ -3143,6 +3786,9 @@ local function UpdatePrepView(f)
 		r:ClearAllPoints()
 		r:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 0, y)
 		r:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, y)
+		local stripe = (rowIdx % 2 == 1) and evenBg or oddBg
+		if r.bg then r.bg:SetColorTexture(stripe[1], stripe[2], stripe[3], stripe[4]) end
+		if r.hl then r.hl:SetColorTexture(hlCol[1], hlCol[2], hlCol[3], hlCol[4]) end
 		local matTag = ""
 		if e.matCost and e.matCost > 0 then
 			local cheaper = (e.price and e.matCost < e.price)
@@ -3181,6 +3827,9 @@ local function UpdatePrepView(f)
 			r:ClearAllPoints()
 			r:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 0, y)
 			r:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, y)
+			local stripe = (i % 2 == 1) and evenBg or oddBg
+			if r.bg then r.bg:SetColorTexture(stripe[1], stripe[2], stripe[3], stripe[4]) end
+			if r.hl then r.hl:SetColorTexture(hlCol[1], hlCol[2], hlCol[3], hlCol[4]) end
 
 			local col = RAID_KIND_COLOR[e.kind] or "|cff9aa4b6"
 			r.top:SetText(string.format("%s%s|r |cffffffff%s|r", col, e.kindLabel, e.name))
@@ -3224,6 +3873,9 @@ local function UpdatePrepView(f)
 			r:ClearAllPoints()
 			r:SetPoint("TOPLEFT", f.prepBox, "TOPLEFT", 0, y)
 			r:SetPoint("TOPRIGHT", f.prepBox, "TOPRIGHT", 0, y)
+			local stripe = (rowIdx % 2 == 1) and evenBg or oddBg
+			if r.bg then r.bg:SetColorTexture(stripe[1], stripe[2], stripe[3], stripe[4]) end
+			if r.hl then r.hl:SetColorTexture(hlCol[1], hlCol[2], hlCol[3], hlCol[4]) end
 			r.left:SetText(string.format("|cff7ae8a4%s|r · |cffffffff%s|r |cff8892a4(%s)|r", c.prof, c.item, c.buff))
 			if c.ok then
 				r.right:SetText(L("|cff34eb7a◆ 已带|r"))
@@ -3239,7 +3891,677 @@ local function UpdatePrepView(f)
 
 	local contentH = math.abs(y) + 8
 	f.prepBox:SetHeight(contentH)
-	f:SetHeight(HEADER_HEIGHT + contentH + 22 + FOOTER_HEIGHT)
+	ResizeStatusFrame(f, HEADER_HEIGHT + contentH + 22 + FOOTER_HEIGHT)
+end
+
+-- ---------- 任务物品按地图统计视图（2.8.0） ----------
+
+local function AcquireQuestMapRow(f, idx)
+	f.questMapRows = f.questMapRows or {}
+	local r = f.questMapRows[idx]
+	if not r then
+		local t = GetTheme()
+		local bg = t and t.questMapRowBg or { 0.85, 0.68, 0.26, 0.10 }
+		local lc = t and t.questMapLeft  or { 1.0, 0.84, 0.34 }
+		local rc = t and t.questMapRight or { 0.62, 0.80, 0.96 }
+		r = CreateFrame("Frame", nil, f.questBox)
+		r:SetHeight(22)
+		r:EnableMouse(true)
+		r:EnableMouseWheel(true)
+		r.bg = r:CreateTexture(nil, "BACKGROUND")
+		r.bg:SetPoint("TOPLEFT", r, "TOPLEFT", 0, -1)
+		r.bg:SetPoint("BOTTOMRIGHT", r, "BOTTOMRIGHT", 0, 2)
+		r.bg:SetColorTexture(bg[1], bg[2], bg[3], bg[4])
+
+		r.left = r:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		r.left:SetPoint("LEFT", r, "LEFT", 4, 0)
+		r.left:SetPoint("RIGHT", r, "RIGHT", -170, 0)
+		SetFontSize(r.left, 11.5, "")
+		r.left:SetJustifyH("LEFT")
+		if r.left.SetWordWrap then r.left:SetWordWrap(false) end
+		r.left:SetTextColor(lc[1], lc[2], lc[3])
+
+		r.right = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.right:SetPoint("RIGHT", r, "RIGHT", -4, 0)
+		SetFontSize(r.right, 10, "")
+		r.right:SetJustifyH("RIGHT")
+		r.right:SetTextColor(rc[1], rc[2], rc[3])
+
+		r:SetScript("OnEnter", function(self)
+			local cur = GetTheme()
+			local hv = cur and cur.questMapRowHover or { 0.85, 0.68, 0.26, 0.24 }
+			self.bg:SetColorTexture(hv[1], hv[2], hv[3], hv[4])
+			if self._mapName then
+				GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+				GameTooltip:AddLine(string.format(L("左键点击：查看「%s」的购买清单"), self._mapName), 1.0, 0.86, 0.42)
+				if self._mapLevelText and self._mapLevelText ~= "" then
+					GameTooltip:AddLine(L("地图等级：") .. self._mapLevelText, 0.78, 0.84, 0.94)
+				end
+				GameTooltip:AddLine(L("地图按等级从高到低排列"), 0.68, 0.74, 0.86)
+				GameTooltip:Show()
+			end
+		end)
+		r:SetScript("OnLeave", function(self)
+			local cur = GetTheme()
+			local nb = cur and cur.questMapRowBg or { 0.85, 0.68, 0.26, 0.10 }
+			self.bg:SetColorTexture(nb[1], nb[2], nb[3], nb[4])
+			GameTooltip:Hide()
+		end)
+		r:SetScript("OnMouseUp", function(self, button)
+			if button == "LeftButton" and self._mapKey and f._questOpenMap then
+				f._questOpenMap(self._mapKey)
+			end
+		end)
+		r:SetScript("OnMouseWheel", function(_, delta)
+			if f._questScrollBy then f._questScrollBy(delta) end
+		end)
+		f.questMapRows[idx] = r
+	end
+	return r
+end
+
+-- 地图详情里的「← 返回全部地图」行
+local function AcquireQuestBackRow(f)
+	if not f.questBackRow then
+		local t = GetTheme()
+		local bg = t and t.questBackBg   or { 0.42, 0.70, 0.94, 0.10 }
+		local tc = t and t.questBackText or { 0.72, 0.86, 1.0 }
+		local r = CreateFrame("Frame", nil, f.questBox)
+		r:SetHeight(22)
+		r:EnableMouse(true)
+		r:EnableMouseWheel(true)
+		r.bg = r:CreateTexture(nil, "BACKGROUND")
+		r.bg:SetPoint("TOPLEFT", r, "TOPLEFT", 0, -1)
+		r.bg:SetPoint("BOTTOMRIGHT", r, "BOTTOMRIGHT", 0, 2)
+		r.bg:SetColorTexture(bg[1], bg[2], bg[3], bg[4])
+
+		r.left = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.left:SetPoint("LEFT", r, "LEFT", 4, 0)
+		SetFontSize(r.left, 10.5, "")
+		r.left:SetJustifyH("LEFT")
+		r.left:SetTextColor(tc[1], tc[2], tc[3])
+
+		r:SetScript("OnEnter", function(self)
+			local cur = GetTheme()
+			local hv = cur and cur.questBackHover or { 0.42, 0.70, 0.94, 0.24 }
+			self.bg:SetColorTexture(hv[1], hv[2], hv[3], hv[4])
+			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+			GameTooltip:AddLine(L("左键点击：返回全部地图"), 0.72, 0.86, 1.0)
+			GameTooltip:AddLine(L("返回按等级排列的地图列表"), 0.68, 0.74, 0.86)
+			GameTooltip:Show()
+		end)
+		r:SetScript("OnLeave", function(self)
+			local cur = GetTheme()
+			local nb = cur and cur.questBackBg or { 0.42, 0.70, 0.94, 0.10 }
+			self.bg:SetColorTexture(nb[1], nb[2], nb[3], nb[4])
+			GameTooltip:Hide()
+		end)
+		r:SetScript("OnMouseUp", function(_, button)
+			if button == "LeftButton" and f._questBackToMaps then f._questBackToMaps() end
+		end)
+		r:SetScript("OnMouseWheel", function(_, delta)
+			if f._questScrollBy then f._questScrollBy(delta) end
+		end)
+		f.questBackRow = r
+	end
+	return f.questBackRow
+end
+
+local function AcquireQuestQuestRow(f, idx)
+	f.questQuestRows = f.questQuestRows or {}
+	local r = f.questQuestRows[idx]
+	if not r then
+		r = CreateFrame("Frame", nil, f.questBox)
+		r:SetHeight(17)
+		r:EnableMouse(true)
+		r:EnableMouseWheel(true)
+		r.left = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.left:SetPoint("LEFT", r, "LEFT", 14, 0)
+		r.left:SetPoint("RIGHT", r, "RIGHT", -78, 0)
+		SetFontSize(r.left, 10.5, "")
+		r.left:SetJustifyH("LEFT")
+		r.left:SetTextColor(0.90, 0.93, 1.0)
+		if r.left.SetWordWrap then r.left:SetWordWrap(false) end
+
+		r.right = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.right:SetPoint("RIGHT", r, "RIGHT", -6, 0)
+		SetFontSize(r.right, 9.5, "")
+		r.right:SetJustifyH("RIGHT")
+		r.right:SetTextColor(0.56, 0.86, 0.72)
+
+		r:SetScript("OnMouseWheel", function(_, delta)
+			if f._questScrollBy then f._questScrollBy(delta) end
+		end)
+		f.questQuestRows[idx] = r
+	end
+	return r
+end
+
+local function AcquireQuestItemRow(f, idx)
+	f.questItemRows = f.questItemRows or {}
+	local r = f.questItemRows[idx]
+	if not r then
+		r = CreateFrame("Button", nil, f.questBox)
+		r:SetHeight(19)
+		r.hl = r:CreateTexture(nil, "HIGHLIGHT")
+		r.hl:SetAllPoints(r)
+		r.hl:SetColorTexture(1, 1, 1, 0.06)
+
+		r.icon = r:CreateTexture(nil, "ARTWORK")
+		r.icon:SetSize(14, 14)
+		r.icon:SetPoint("LEFT", r, "LEFT", 24, 0)
+		r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+		r.nameTxt = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.nameTxt:SetPoint("LEFT", r, "LEFT", 42, 0)
+		SetFontSize(r.nameTxt, 10.5, "")
+		r.nameTxt:SetJustifyH("LEFT")
+		if r.nameTxt.SetWordWrap then r.nameTxt:SetWordWrap(false) end
+
+		r.priceTxt = r:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		r.priceTxt:SetPoint("RIGHT", r, "RIGHT", -4, 0)
+		SetFontSize(r.priceTxt, 10, "")
+		r.priceTxt:SetJustifyH("RIGHT")
+
+		r:SetScript("OnEnter", function(self)
+			GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+			if self._itemID then
+				GameTooltip:SetHyperlink("item:" .. self._itemID)
+			elseif self._searchName then
+				GameTooltip:SetText(self._searchName, 0.95, 0.92, 0.82)
+			end
+			GameTooltip:AddLine(" ")
+			local need = self._needQty or 1
+			GameTooltip:AddLine(string.format(L("任务需要：%d 个"), need), 0.86, 0.92, 1.0)
+			if self._required and self._required > 0 then
+				GameTooltip:AddLine(string.format(L("任务进度：%d/%d"), self._fulfilled or 0, self._required), 0.70, 0.76, 0.86)
+			end
+			if self._owned and self._owned > 0 then
+				GameTooltip:AddLine(string.format(L("背包已有：%d 个"), self._owned), 0.70, 0.76, 0.86)
+			end
+			local Prep = ns.PrepAdvisor
+			if self._buyable then
+				if self._price and self._price > 0 and Prep then
+					GameTooltip:AddDoubleLine(L("拍卖行单价："), Prep.FormatMoneyCompact(self._price), 0.78, 0.82, 0.90, 0.95, 0.92, 0.80)
+					GameTooltip:AddDoubleLine(L("预计合计："), Prep.FormatMoneyCompact(self._price * need), 0.78, 0.82, 0.90, 0.35, 0.95, 0.55)
+				else
+					GameTooltip:AddLine(L("尚未扫到拍卖行价格（打开拍卖行扫描后点「刷新」）"), 0.65, 0.72, 0.82)
+				end
+				GameTooltip:AddLine(" ")
+				if Prep and Prep.IsAHOpen() then
+					GameTooltip:AddLine(L("左键点击：在拍卖行精准搜索该物品"), 0.35, 0.95, 0.55)
+				else
+					GameTooltip:AddLine(L("打开拍卖行后点击此行可一键精准搜索"), 0.65, 0.72, 0.82)
+				end
+			elseif self._blockReason == "unknown" then
+				GameTooltip:AddLine(" ")
+				GameTooltip:AddLine(L("未能把这条目标文本匹配到物品 ID，可能是新物品或文本格式不同。"), 0.86, 0.68, 0.40, true)
+				GameTooltip:AddLine(L("输入 /tcd quest debug 可逐条查看解析结果。"), 0.65, 0.72, 0.82)
+			else
+				GameTooltip:AddLine(" ")
+				if self._blockReason == "bound" then
+					GameTooltip:AddLine(L("该物品为拾取绑定，无法在拍卖行购买。"), 0.70, 0.72, 0.78)
+				else
+					GameTooltip:AddLine(L("该物品属于任务物品，无法在拍卖行购买。"), 0.70, 0.72, 0.78)
+				end
+			end
+			GameTooltip:Show()
+		end)
+		r:SetScript("OnLeave", function()
+			GameTooltip:Hide()
+		end)
+		r:SetScript("OnClick", function(self)
+			if self._buyable and self._searchName and ns.PrepAdvisor then
+				if not ns.PrepAdvisor.SearchAtAH(self._searchName, self._needQty) then
+					print(L("|cffffd154[转化CD]|r 请先打开拍卖行，再点击任务物品搜索；打开后会自动按缺口数量精准搜索。"))
+				end
+			end
+		end)
+		r:SetScript("OnMouseWheel", function(_, delta)
+			if f._questScrollBy then f._questScrollBy(delta) end
+		end)
+		r:EnableMouseWheel(true)
+		f.questItemRows[idx] = r
+	end
+	return r
+end
+
+-- 地图等级文本（如 "43-45级"）；拿不到任务等级时返回空串
+local function FormatQuestMapLevel(map)
+	local mn, mx = map.minLevel, map.maxLevel
+	if not mx or mx <= 0 then return "" end
+	mn = mn or mx
+	if mn == mx then return string.format(L("%d级"), mx) end
+	return string.format(L("%d-%d级"), mn, mx)
+end
+
+-- 地图列表视图：默认列出所有地图（按等级从高到低），搜索词匹配地图名 / 该地图下任务名 / 可购物品名
+local function BuildQuestMapListView(res, filter)
+	local out = {
+		maps = {}, mapCount = 0, questCount = 0, itemCount = 0,
+		pricedCount = 0, unpricedCount = 0, blockedCount = 0, totalCost = 0,
+	}
+	local f = filter or ""
+	for _, map in ipairs(res.maps or {}) do
+		local hit = (f == "")
+		if not hit then
+			hit = tostring(map.name):lower():find(f, 1, true) ~= nil
+				or (map.searchText ~= nil and map.searchText:find(f, 1, true) ~= nil)
+		end
+		if hit then
+			local fm = {
+				map = map, mapName = map.name, quests = {},
+				questCount = map.questCount or 0, itemCount = map.itemCount or 0,
+				pricedCount = map.pricedCount or 0, unpricedCount = map.unpricedCount or 0,
+				blockedCount = map.blockedCount or 0, totalCost = map.totalCost or 0,
+			}
+			out.maps[#out.maps + 1] = fm
+			out.mapCount = out.mapCount + 1
+			out.questCount = out.questCount + fm.questCount
+			out.itemCount = out.itemCount + fm.itemCount
+			out.pricedCount = out.pricedCount + fm.pricedCount
+			out.unpricedCount = out.unpricedCount + fm.unpricedCount
+			out.blockedCount = out.blockedCount + fm.blockedCount
+			out.totalCost = out.totalCost + fm.totalCost
+		end
+	end
+	return out
+end
+
+-- 单张地图的购买清单（只含可购物品；搜索词匹配任务名 / 物品名 / 地图名）
+local function BuildQuestMapDetailView(map, filter)
+	local out = {
+		map = map, quests = {}, questCount = 0, itemCount = 0,
+		pricedCount = 0, unpricedCount = 0, blockedCount = map.blockedCount or 0, totalCost = 0,
+	}
+	local f = filter or ""
+	local mapHit = f ~= "" and tostring(map.name):lower():find(f, 1, true) ~= nil
+	for _, q in ipairs(map.quests or {}) do
+		local qHit = (f == "") or mapHit or tostring(q.title):lower():find(f, 1, true) ~= nil
+		local items = {}
+		for _, it in ipairs(q.items) do
+			local hit = qHit
+			if not hit then
+				hit = tostring(it.name):lower():find(f, 1, true) ~= nil
+					or (it.searchName ~= nil and tostring(it.searchName):lower():find(f, 1, true) ~= nil)
+			end
+			if hit then items[#items + 1] = it end
+		end
+		if #items > 0 then
+			out.quests[#out.quests + 1] = { q = q, items = items }
+			out.questCount = out.questCount + 1
+			for _, it in ipairs(items) do
+				if it.buyable then
+					out.itemCount = out.itemCount + 1
+					if it.price and it.price > 0 then
+						out.pricedCount = out.pricedCount + 1
+						out.totalCost = out.totalCost + (it.total or (it.price * (it.need or 1)))
+					else
+						out.unpricedCount = out.unpricedCount + 1
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- 渲染签名：数据没变就直接跳过，避免每秒刷新时重复排版/改高度造成面板跳动
+local function BuildQuestSignature(res, rawFilter, filter, selectedKey)
+	local parts
+	if res.noAPI then
+		parts = { "noapi", filter, tostring(selectedKey or "") }
+	elseif res.pending then
+		parts = { "pending", tostring(res.pendingCount or 0), filter, tostring(selectedKey or "") }
+	else
+		parts = {
+			"ok", tostring(res.hasAH), tostring(res.hasDB), rawFilter, filter, tostring(selectedKey or ""),
+			tostring(res.mapCount), tostring(res.questCount), tostring(res.itemCount),
+			tostring(res.pricedCount), tostring(res.unpricedCount), tostring(res.blockedCount or 0),
+			tostring(res.totalCost),
+		}
+		for _, map in ipairs(res.maps or {}) do
+			parts[#parts + 1] = table.concat({
+				"m", tostring(map.key or map.mapID or 0), tostring(map.name),
+				tostring(map.questCount), tostring(map.itemCount), tostring(map.totalCost),
+				tostring(map.blockedCount or 0), tostring(map.minLevel or 0), tostring(map.maxLevel or 0),
+				tostring(map.totalQuests or 0),
+			}, ":")
+			for _, q in ipairs(map.quests) do
+				parts[#parts + 1] = "q" .. tostring(q.questID) .. ":" .. tostring(q.title) .. ":" .. tostring(q.level or 0)
+				for _, it in ipairs(q.items) do
+					parts[#parts + 1] = table.concat({
+						tostring(it.itemID or 0), tostring(it.name), tostring(it.icon or ""),
+						tostring(it.need or 0), tostring(it.fulfilled or 0), tostring(it.required or 0),
+						tostring(it.price or 0), it.buyable and "1" or "0", tostring(it.blockReason or ""),
+						tostring(it.quality or -1),
+					}, ",")
+				end
+			end
+		end
+	end
+	return table.concat(parts, "|")
+end
+
+local function EnsureQuestEmpty(f)
+	if not f.questEmpty then
+		local fs = f.questBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+		SetFontSize(fs, 10.5, "")
+		fs:SetJustifyH("LEFT")
+		fs:SetTextColor(0.66, 0.72, 0.82)
+		if fs.SetWordWrap then fs:SetWordWrap(true) end
+		f.questEmpty = fs
+	end
+	return f.questEmpty
+end
+
+local function UpdateQuestView(f)
+	local Quest = ns.QuestAdvisor
+	local Prep = ns.PrepAdvisor
+	if not Quest or not Prep then return end
+	local res = Quest.GetModel(false)
+	local rawFilter = f.questFilterRaw or ""
+	local filter = f.questFilter or rawFilter:lower()
+	local t = GetTheme()
+	local prefix = (t and t.titlePrefix) or ""
+
+	if f.viewBadge then
+		f.viewBadge.text:SetText(prefix .. L("任务采购"))
+		f.viewBadge:SetWidth(math.max(68, (f.viewBadge.text:GetStringWidth() or 56) + 18))
+		f.viewBadge:Show()
+	end
+	f.questBtn.label:SetText(L("返回"))
+	f.prepBtn.label:SetText(L("备品"))
+	if res.hasAH and res.hasDB then
+		f.questAHBadge:SetText(L("|cff34eb7aAH已联动|r"))
+	else
+		f.questAHBadge:SetText(L("|cff7a8090未连AH|r"))
+	end
+	f.hint:SetText(L("滚轮滚动 · 点地图行进图看清单 · 点物品行AH搜索 · 右键隐藏"))
+
+	-- 物品数据还在加载：先显示「读取中」，不改面板高度；数据齐了一次成型
+	if res.pending then
+		for _, r in ipairs(f.questMapRows or {}) do r:Hide() end
+		for _, r in ipairs(f.questQuestRows or {}) do r:Hide() end
+		for _, r in ipairs(f.questItemRows or {}) do r:Hide() end
+		if f.questBackRow then f.questBackRow:Hide() end
+		f.questSummary:SetText(string.format(L("正在读取物品信息（%d 件）…"), res.pendingCount or 0))
+		local fs = EnsureQuestEmpty(f)
+		fs:ClearAllPoints()
+		fs:SetPoint("TOPLEFT", f.questBox, "TOPLEFT", 4, -6)
+		fs:SetWidth(FRAME_WIDTH - 44)
+		fs:SetText(L("首次打开会先读取任务物品的名称、图标与可交易信息，马上就好。"))
+		fs:Show()
+		if f._questNeedsScrollReset then
+			f._questNeedsScrollReset = false
+			f.questScroll:SetVerticalScroll(0)
+		end
+		f._questSig = nil
+		if not f._questPendingScheduled and C_Timer and C_Timer.After then
+			f._questPendingScheduled = true
+			C_Timer.After(0.25, function()
+				f._questPendingScheduled = nil
+				if f:IsShown() and f.activeTab == "quest" then UpdateStatusFrame() end
+			end)
+		end
+		return
+	end
+
+	-- 当前选中的地图（地图详情视图）；地图不在了就退回地图列表
+	local selKey = f._questSelectedKey
+	local selMap
+	if selKey and not res.noAPI then
+		for _, map in ipairs(res.maps or {}) do
+			local key = tostring(map.key or map.mapID or map.name)
+			if key == tostring(selKey) then selMap = map break end
+		end
+		if not selMap then
+			f._questSelectedKey = nil
+			selKey = nil
+		end
+	end
+	local selKeyStr = selMap and tostring(selMap.key or selMap.mapID or selMap.name) or nil
+
+	local sig = BuildQuestSignature(res, rawFilter, filter, selKeyStr)
+	if f._questSig == sig then return end
+
+	for _, r in ipairs(f.questMapRows or {}) do r:Hide() end
+	for _, r in ipairs(f.questQuestRows or {}) do r:Hide() end
+	for _, r in ipairs(f.questItemRows or {}) do r:Hide() end
+	if f.questBackRow then f.questBackRow:Hide() end
+	if f.questEmpty then f.questEmpty:Hide() end
+	f.questSummary:SetText("")
+
+	local y = -4
+	local contentH = 96
+	local mapIdx, questIdx, itemIdx = 0, 0, 0
+
+	if not res.noAPI then
+		if selMap then
+			-- ===== 地图详情：只看这张地图要买的任务物品 =====
+			local back = AcquireQuestBackRow(f)
+			back:ClearAllPoints()
+			back:SetPoint("TOPLEFT", f.questBox, "TOPLEFT", 0, y)
+			back:SetPoint("TOPRIGHT", f.questBox, "TOPRIGHT", 0, y)
+			back.left:SetText(string.format(L("← 返回全部地图（%d 张）"), res.mapCount or 0))
+			back:Show()
+			y = y - 26
+
+			local dview = BuildQuestMapDetailView(selMap, filter)
+			local lvText = FormatQuestMapLevel(selMap)
+			if filter ~= "" then
+				if dview.questCount > 0 then
+					local summary = string.format(L("筛选「%s」：%d 个任务 · %d 件可购 · 合计 %s"),
+						rawFilter, dview.questCount, dview.itemCount,
+						dview.pricedCount > 0 and Prep.FormatMoneyCompact(dview.totalCost) or L("待扫价"))
+					if dview.unpricedCount > 0 then
+						summary = summary .. " " .. string.format(L("(%d 件待扫价)"), dview.unpricedCount)
+					end
+					f.questSummary:SetText(summary)
+				else
+					f.questSummary:SetText(string.format(L("筛选「%s」无匹配"), rawFilter))
+				end
+			else
+				local summary = "◆ " .. selMap.name
+				if lvText ~= "" then summary = summary .. "  |cff8892a4(" .. lvText .. ")|r" end
+				if (selMap.itemCount or 0) > 0 then
+					summary = summary .. string.format(L(" · 可购 %d 件 · 合计 %s"), selMap.itemCount,
+						(selMap.pricedCount or 0) > 0 and Prep.FormatMoneyCompact(selMap.totalCost) or L("待扫价"))
+					if (selMap.unpricedCount or 0) > 0 then
+						summary = summary .. " " .. string.format(L("(%d 件待扫价)"), selMap.unpricedCount)
+					end
+				else
+					summary = summary .. " · " .. L("无可购物品")
+				end
+				if (selMap.blockedCount or 0) > 0 then
+					summary = summary .. " " .. string.format(L("（另 %d 项不可购/未识别已隐藏）"), selMap.blockedCount)
+				end
+				f.questSummary:SetText(summary)
+			end
+
+			for _, qv in ipairs(dview.quests) do
+				questIdx = questIdx + 1
+				local qr = AcquireQuestQuestRow(f, questIdx)
+				qr:ClearAllPoints()
+				qr:SetPoint("TOPLEFT", f.questBox, "TOPLEFT", 0, y)
+				qr:SetPoint("TOPRIGHT", f.questBox, "TOPRIGHT", 0, y)
+				qr.left:SetText("· " .. qv.q.title)
+				local qBuy = 0
+				for _, it in ipairs(qv.items) do
+					if it.buyable then qBuy = qBuy + 1 end
+				end
+				qr.right:SetText(string.format(L("可购 %d 件"), qBuy))
+				qr.right:SetTextColor(0.56, 0.86, 0.72)
+				qr:Show()
+				y = y - 17
+
+				for _, it in ipairs(qv.items) do
+					itemIdx = itemIdx + 1
+					local ir = AcquireQuestItemRow(f, itemIdx)
+					ir:ClearAllPoints()
+					ir:SetPoint("TOPLEFT", f.questBox, "TOPLEFT", 0, y)
+					ir:SetPoint("TOPRIGHT", f.questBox, "TOPRIGHT", 0, y)
+					ir._itemID = it.itemID
+					ir._searchName = it.searchName or it.name
+					ir._needQty = it.need
+					ir._price = it.price
+					ir._fulfilled = it.fulfilled
+					ir._required = it.required
+					ir._owned = it.owned
+					ir._buyable = it.buyable
+					ir._blockReason = it.blockReason
+					ir.icon:SetTexture(it.icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+
+					local nm = it.name .. " ×" .. it.need
+					if it.required and it.required > 0 then
+						nm = nm .. string.format(L("  (%d/%d)"), it.fulfilled or 0, it.required)
+					elseif it.owned and it.owned > 0 then
+						nm = nm .. string.format(L("  (已有 %d)"), it.owned)
+					end
+					ir.nameTxt:SetText(nm)
+					local qcol = it.quality and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[it.quality]
+					if qcol and qcol.r then
+						ir.nameTxt:SetTextColor(qcol.r, qcol.g, qcol.b)
+					else
+						ir.nameTxt:SetTextColor(0.92, 0.95, 1.0)
+					end
+					if it.price and it.price > 0 then
+						ir.priceTxt:SetText(Prep.FormatMoney(it.total or (it.price * it.need)))
+						ir.priceTxt:SetTextColor(1, 1, 1)
+					else
+						ir.priceTxt:SetText(L("待扫AH"))
+						ir.priceTxt:SetTextColor(0.52, 0.56, 0.64)
+					end
+					ir:Show()
+					y = y - 19
+				end
+				y = y - 2
+			end
+
+			contentH = math.abs(y) + 8
+			if dview.questCount == 0 then
+				local fs = EnsureQuestEmpty(f)
+				local msg
+				if filter ~= "" then
+					msg = string.format(L("该地图没有匹配「%s」的任务或物品。\n清空搜索框可显示该地图的全部购买清单。"), rawFilter)
+				else
+					msg = L("该地图没有可购买的任务物品。")
+					if (selMap.totalQuests or 0) > 0 then
+						msg = msg .. "\n" .. string.format(L("该地图共有 %d 个未完成任务，但都不需要从拍卖行购买（拾取绑定 / 任务物品无法购买）。"), selMap.totalQuests)
+					end
+				end
+				fs:ClearAllPoints()
+				fs:SetPoint("TOPLEFT", f.questBox, "TOPLEFT", 4, y - 4)
+				fs:SetWidth(FRAME_WIDTH - 44)
+				fs:SetText(msg)
+				fs:Show()
+				contentH = math.abs(y) + 54
+			end
+		else
+			-- ===== 地图列表：全部地图按等级从高到低，点进去看该地图要买什么 =====
+			local view = BuildQuestMapListView(res, filter)
+			if filter ~= "" then
+				if view.mapCount > 0 then
+					local summary = string.format(L("筛选「%s」：%d/%d 张地图 · %d 个任务 · %d 件可购 · 合计 %s"),
+						rawFilter, view.mapCount, res.mapCount, view.questCount, view.itemCount,
+						view.pricedCount > 0 and Prep.FormatMoneyCompact(view.totalCost) or L("待扫价"))
+					if view.unpricedCount > 0 then
+						summary = summary .. " " .. string.format(L("(%d 件待扫价)"), view.unpricedCount)
+					end
+					f.questSummary:SetText(summary)
+				else
+					f.questSummary:SetText(string.format(L("筛选「%s」无匹配"), rawFilter))
+				end
+			elseif view.mapCount > 0 then
+				local summary = string.format(L("共 %d 张地图 · %d 个任务 · %d 件可购 · 合计 %s"),
+					view.mapCount, view.questCount, view.itemCount,
+					view.pricedCount > 0 and Prep.FormatMoneyCompact(view.totalCost) or L("待扫价"))
+				if view.unpricedCount > 0 then
+					summary = summary .. " " .. string.format(L("(%d 件待扫价)"), view.unpricedCount)
+				end
+				if (res.blockedCount or 0) > 0 then
+					summary = summary .. " " .. string.format(L("（另 %d 项不可购/未识别已隐藏）"), res.blockedCount)
+				end
+				f.questSummary:SetText(summary)
+			end
+
+			for _, fm in ipairs(view.maps) do
+				mapIdx = mapIdx + 1
+				local mr = AcquireQuestMapRow(f, mapIdx)
+				mr:ClearAllPoints()
+				mr:SetPoint("TOPLEFT", f.questBox, "TOPLEFT", 0, y)
+				mr:SetPoint("TOPRIGHT", f.questBox, "TOPRIGHT", 0, y)
+				local lvText = FormatQuestMapLevel(fm.map)
+				mr._mapName = fm.mapName
+				mr._mapKey = tostring(fm.map.key or fm.map.mapID or fm.mapName)
+				mr._mapLevelText = lvText
+				mr._mapTotalQuests = fm.map.totalQuests or 0
+				local leftText = "◆ " .. fm.mapName
+				if lvText ~= "" then leftText = leftText .. "  |cff8892a4(" .. lvText .. ")|r" end
+				mr.left:SetText(leftText)
+				local stat
+				if fm.itemCount > 0 then
+					stat = string.format(L("可购 %d 件 · %s"), fm.itemCount,
+						fm.pricedCount > 0 and Prep.FormatMoneyCompact(fm.totalCost) or L("待扫价"))
+					if fm.unpricedCount > 0 then
+						stat = stat .. string.format(L(" · %d 待扫"), fm.unpricedCount)
+					end
+				else
+					stat = L("无可购物品")
+				end
+				mr.right:SetText(stat)
+				mr:Show()
+				y = y - 24
+			end
+
+			contentH = math.abs(y) + 8
+			if view.mapCount == 0 then
+				local fs = EnsureQuestEmpty(f)
+				local msg
+				if filter ~= "" then
+					msg = string.format(L("没有匹配「%s」的地图、任务或物品。\n清空搜索框可显示全部地图；搜索支持地图名、任务名或物品名。"), rawFilter)
+				else
+					msg = L("没有可显示的地图。")
+				end
+				fs:ClearAllPoints()
+				fs:SetPoint("TOPLEFT", f.questBox, "TOPLEFT", 4, -6)
+				fs:SetWidth(FRAME_WIDTH - 44)
+				fs:SetText(msg)
+				fs:Show()
+				contentH = 96
+			end
+		end
+	else
+		local fs = EnsureQuestEmpty(f)
+		fs:ClearAllPoints()
+		fs:SetPoint("TOPLEFT", f.questBox, "TOPLEFT", 4, -6)
+		fs:SetWidth(FRAME_WIDTH - 44)
+		fs:SetText(L("当前客户端缺少任务日志接口，无法统计任务物品。"))
+		fs:Show()
+		contentH = 96
+	end
+
+	local viewportH = math.min(contentH, QUEST_VIEW_MAX_H)
+	local totalH = QUEST_HEADER_H + viewportH
+	f.questView:SetHeight(totalH)
+	f.questScroll:SetHeight(viewportH)
+	f.questBox:SetSize(FRAME_WIDTH - 24, contentH)
+	if f._questNeedsScrollReset then
+		f._questNeedsScrollReset = false
+		f.questScroll:SetVerticalScroll(0)
+	end
+	local maxScroll = math.max(0, contentH - viewportH)
+	local curScroll = f.questScroll:GetVerticalScroll() or 0
+	if curScroll > maxScroll then f.questScroll:SetVerticalScroll(maxScroll) end
+	f._questScrollBy = function(delta)
+		local cur = f.questScroll:GetVerticalScroll() or 0
+		local mx = math.max(0, contentH - viewportH)
+		local nv = cur - (delta or 0) * 48
+		if nv < 0 then nv = 0 elseif nv > mx then nv = mx end
+		f.questScroll:SetVerticalScroll(nv)
+	end
+	ResizeStatusFrame(f, HEADER_HEIGHT + totalH + 22 + FOOTER_HEIGHT)
+	f._questSig = sig
 end
 
 UpdateStatusFrame = function()
@@ -3247,27 +4569,26 @@ UpdateStatusFrame = function()
 	if not f then return end
 
 	local settings = GetSettings()
+	local t = GetTheme()
 	local curKey = GetCharKey() or ""
-	local displayChar = CharDisplayName(curKey)
-	f.charName:SetText(displayChar ~= "" and displayChar or curKey)
 
-	-- 更新顶栏音效按钮状态与底色
-	if settings.soundEnabled then
-		f.soundBtn.label:SetText(L("音效"))
-		f.soundBtn:SetStyleColors(SOUND_BTN_ON.bg, SOUND_BTN_ON.hover, SOUND_BTN_ON.bd, SOUND_BTN_ON.txt)
-	else
-		f.soundBtn.label:SetText(L("静音"))
-		f.soundBtn:SetStyleColors(SOUND_BTN_OFF.bg, SOUND_BTN_OFF.hover, SOUND_BTN_OFF.bd, SOUND_BTN_OFF.txt)
-	end
+	-- 顶栏「设置」按钮默认文字（多角色有就绪时在 CD 视图加小圆点）
+	f.settingsBtn.label:SetText(L("设置"))
 
-	-- 左下角：战斗缺增益报警开关按钮
+	-- 左下角：战斗缺增益报警开关按钮（跟随当前皮肤）
+	local bOn  = t and t.buttons.buffOn
+	local bOff = t and t.buttons.buffOff
 	if settings.buffAlertEnabled then
 		f.buffBtn.label:SetText(L("增益报警:开"))
-		f.buffBtn:SetStyleColors(BUFF_BTN_ON.bg, BUFF_BTN_ON.hover, BUFF_BTN_ON.bd, BUFF_BTN_ON.txt)
+		if bOn then
+			f.buffBtn:SetStyleColors(bOn.bg, bOn.hover, bOn.bd, bOn.txt)
+		end
 		f.buffBtn.tooltipText = L("战斗缺增益报警：已开启（点击关闭）")
 	else
 		f.buffBtn.label:SetText(L("增益报警:关"))
-		f.buffBtn:SetStyleColors(BUFF_BTN_OFF.bg, BUFF_BTN_OFF.hover, BUFF_BTN_OFF.bd, BUFF_BTN_OFF.txt)
+		if bOff then
+			f.buffBtn:SetStyleColors(bOff.bg, bOff.hover, bOff.bd, bOff.txt)
+		end
 		f.buffBtn.tooltipText = L("战斗缺增益报警：已关闭（点击开启）")
 	end
 
@@ -3276,18 +4597,40 @@ UpdateStatusFrame = function()
 		for _, cdType in ipairs(CD_ORDER) do f.cards[cdType]:Hide() end
 		f.emptyCard:Hide()
 		f.altSection:Hide()
+		f.questView:Hide()
+		f._questSig = nil
+		f._questSelectedKey = nil
+		if f.questSearch and f.questSearch.HasFocus and f.questSearch:HasFocus() then f.questSearch:ClearFocus() end
 		f.prepBox:Show()
 		UpdatePrepView(f)
 		return
 	end
 
+	-- 若当前在「任务物品」视图
+	if f.activeTab == "quest" then
+		for _, cdType in ipairs(CD_ORDER) do f.cards[cdType]:Hide() end
+		f.emptyCard:Hide()
+		f.altSection:Hide()
+		f.prepBox:Hide()
+		f.questView:Show()
+		UpdateQuestView(f)
+		return
+	end
+
 	-- 切回「CD监控」视图
 	f.prepBox:Hide()
-	f.title:SetText(L("转化 & 潜心研究 CD"))
+	f.questView:Hide()
+	f._questSig = nil
+	f._questSelectedKey = nil
+	if f.questSearch and f.questSearch.HasFocus and f.questSearch:HasFocus() then f.questSearch:ClearFocus() end
+	if f.viewBadge then f.viewBadge:Hide() end
 	f.prepBtn.label:SetText(L("备品"))
-	f.hint:SetText(L("冷却前2分钟弹窗+音效报警 · Shift+左键手动记录 · 右键隐藏"))
+	f.questBtn.label:SetText(L("任务"))
+	f.hint:SetText((t and t.festive)
+		and L("★ 冬幕快乐 · 冷却前2分钟弹窗预警 · Shift+左键手动记录 · 右键隐藏")
+		or L("冷却前2分钟弹窗+音效报警 · Shift+左键手动记录 · 右键隐藏"))
 
-	-- 统计其他角色就绪数量，给"多角色"按钮加标记
+	-- 统计其他角色就绪数量，给「设置」按钮加标记
 	local altList = {}
 	local altReadyCount = 0
 	for charKey, data in pairs(TransmuteCDDB or {}) do
@@ -3309,9 +4652,7 @@ UpdateStatusFrame = function()
 	table.sort(altList, function(a, b) return a.charKey < b.charKey end)
 
 	if altReadyCount > 0 then
-		f.altsBtn.label:SetText(L("角色|cff34eb7a●|r"))
-	else
-		f.altsBtn.label:SetText(settings.showAlts and L("收起") or L("多角色"))
+		f.settingsBtn.label:SetText(L("设置|cff34eb7a●|r"))
 	end
 
 	-- 动态筛选并排布当前角色已学习的专业/技能卡片（未学习的不显示）
@@ -3348,28 +4689,43 @@ UpdateStatusFrame = function()
 				card.timeText:SetText(L("|cff7a8090未记录|r"))
 				card.subText:SetText(meta.desc)
 				card.bar:SetValue(0)
-				card.bar:SetStatusBarColor(0.35, 0.38, 0.46, 0.6)
-				card.accentBar:SetColorTexture(0.38, 0.40, 0.48, 0.7)
-				card:SetRoundedBorderColor(0.28, 0.30, 0.38, 0.72)
-				card.iconBox:SetRoundedBorderColor(0.42, 0.44, 0.52, 0.75)
+				local ib  = t and t.idleBar        or { 0.35, 0.38, 0.46, 0.6 }
+				local ia  = t and t.idleAccent     or { 0.38, 0.40, 0.48, 0.7 }
+				local ibd = t and t.idleBorder     or { 0.28, 0.30, 0.38, 0.72 }
+				local iib = t and t.idleIconBorder or { 0.42, 0.44, 0.52, 0.75 }
+				card.bar:SetStatusBarColor(ib[1], ib[2], ib[3], ib[4])
+				card.accentBar:SetColorTexture(ia[1], ia[2], ia[3], ia[4])
+				card:SetRoundedBorderColor(ibd[1], ibd[2], ibd[3], ibd[4])
+				card.iconBox:SetRoundedBorderColor(iib[1], iib[2], iib[3], iib[4])
+				if card.barSpark then card.barSpark:Hide() end
 			elseif remaining <= 0 then
-				card.timeText:SetText(L("|cff34eb7a◆ 已就绪|r"))
+				card.timeText:SetText((t and t.festive) and L("|cff52ff94★ 已就绪|r") or L("|cff34eb7a◆ 已就绪|r"))
 				card.subText:SetText(L("|cff7ae8a4可以立即使用！|r"))
 				card.bar:SetValue(1)
-				card.bar:SetStatusBarColor(0.20, 0.90, 0.48, 1.0)
-				card.accentBar:SetColorTexture(0.20, 0.92, 0.48, 1.0)
-				card:SetRoundedBorderColor(0.22, 0.85, 0.48, 0.90)
-				card.iconBox:SetRoundedBorderColor(0.25, 0.92, 0.50, 0.95)
+				local rb  = t and t.readyBar    or { 0.20, 0.90, 0.48, 1.0 }
+				local ra  = t and t.readyAccent or { 0.20, 0.92, 0.48, 1.0 }
+				local rbd = t and t.readyBorder or { 0.22, 0.85, 0.48, 0.90 }
+				local rib = t and t.readyIconBd or { 0.25, 0.92, 0.50, 0.95 }
+				card.bar:SetStatusBarColor(rb[1], rb[2], rb[3], rb[4])
+				card.accentBar:SetColorTexture(ra[1], ra[2], ra[3], ra[4])
+				card:SetRoundedBorderColor(rbd[1], rbd[2], rbd[3], rbd[4])
+				card.iconBox:SetRoundedBorderColor(rib[1], rib[2], rib[3], rib[4])
+				if card.barSpark then card.barSpark:Hide() end
 			elseif remaining <= WARN_BUFFER then
 				local readyTime = GetReadyTime(cdType)
 				card.timeText:SetText("|cffffaa2b▲ " .. FormatRemaining(remaining) .. "|r")
 				card.subText:SetText(L("|cffffbe55即将就绪|r · ") .. FormatReadyTime(readyTime))
 				local pct = math.max(0, math.min(1, 1 - (remaining / CD[cdType])))
 				card.bar:SetValue(pct)
-				card.bar:SetStatusBarColor(1.0, 0.60, 0.16, 1.0)
-				card.accentBar:SetColorTexture(1.0, 0.62, 0.16, 1.0)
-				card:SetRoundedBorderColor(1.0, 0.64, 0.18, 0.95)
-				card.iconBox:SetRoundedBorderColor(1.0, 0.68, 0.22, 0.95)
+				local wb  = t and t.warnBar    or { 1.0, 0.60, 0.16, 1.0 }
+				local wa  = t and t.warnAccent or { 1.0, 0.62, 0.16, 1.0 }
+				local wbd = t and t.warnBorder or { 1.0, 0.64, 0.18, 0.95 }
+				local wib = t and t.warnIconBd or { 1.0, 0.68, 0.22, 0.95 }
+				card.bar:SetStatusBarColor(wb[1], wb[2], wb[3], wb[4])
+				card.accentBar:SetColorTexture(wa[1], wa[2], wa[3], wa[4])
+				card:SetRoundedBorderColor(wbd[1], wbd[2], wbd[3], wbd[4])
+				card.iconBox:SetRoundedBorderColor(wib[1], wib[2], wib[3], wib[4])
+				if card.barSpark then card.barSpark:SetShown(pct > 0.02 and pct < 0.99) end
 			else
 				local readyTime = GetReadyTime(cdType)
 				card.timeText:SetText("|cffffffff" .. FormatRemaining(remaining) .. "|r")
@@ -3377,9 +4733,11 @@ UpdateStatusFrame = function()
 				local pct = math.max(0, math.min(1, 1 - (remaining / CD[cdType])))
 				card.bar:SetValue(pct)
 				card.bar:SetStatusBarColor(meta.accent[1], meta.accent[2], meta.accent[3], 0.95)
-				card.accentBar:SetColorTexture(meta.accent[1], meta.accent[2], meta.accent[3], 0.9)
-				card:SetRoundedBorderColor(0.32, 0.35, 0.44, 0.78)
+				card.accentBar:SetColorTexture(meta.accent[1], meta.accent[2], meta.accent[3], 0.92)
+				local cb = t and t.cardBorder or { 0.32, 0.35, 0.44, 0.78 }
+				card:SetRoundedBorderColor(cb[1], cb[2], cb[3], cb[4])
 				card.iconBox:SetRoundedBorderColor(meta.accent[1] * 0.85, meta.accent[2] * 0.85, meta.accent[3] * 0.85, 0.88)
+				if card.barSpark then card.barSpark:SetShown(pct > 0.02 and pct < 0.99) end
 			end
 		end
 	end
@@ -3393,11 +4751,11 @@ UpdateStatusFrame = function()
 		f.altSection:SetPoint("TOPLEFT", f, "TOPLEFT", 12, topY - cardsHeight - 10)
 		f.altSection:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, topY - cardsHeight - 10)
 		f.altSection:Show()
-		local rowHeight = 19
+		local rowHeight = 20
 		local count = math.max(1, #altList)
 		local sectionHeight = 26 + count * rowHeight + 6
 		f.altSection:SetHeight(sectionHeight)
-		f:SetHeight(dynBaseHeight + sectionHeight + 10)
+		ResizeStatusFrame(f, dynBaseHeight + sectionHeight + 10)
 
 		for _, row in ipairs(f.altRows) do
 			row:Hide()
@@ -3418,9 +4776,10 @@ UpdateStatusFrame = function()
 					f.altRows[i] = f.altSection:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
 					SetFontSize(f.altRows[i], 11, "")
 				end
+				local yOff = -24 - (i - 1) * rowHeight
 				local row = f.altRows[i]
 				row:ClearAllPoints()
-				row:SetPoint("TOPLEFT", f.altSection, "TOPLEFT", 4, -24 - (i - 1) * rowHeight)
+				row:SetPoint("TOPLEFT", f.altSection, "TOPLEFT", 4, yOff)
 				row:SetPoint("RIGHT", f.altSection, "RIGHT", -4, 0)
 				row:SetJustifyH("LEFT")
 
@@ -3436,7 +4795,7 @@ UpdateStatusFrame = function()
 				if row.SetWordWrap then row:SetWordWrap(false) end
 				row:SetText(string.format("|cffcfd6e6%s|r  |cff8c96a8%s|r", whoName, table.concat(parts, "  ")))
 				-- 整行超宽时只缩字号，角色名永远完整可读
-				local avail = (f.altSection:GetWidth() or 0) - 8
+				local avail = (f.altSection:GetWidth() or 0) - 10
 				local size = 11
 				SetFontSize(row, size, "")
 				while avail > 80 and row:GetStringWidth() > avail and size > 9 do
@@ -3452,7 +4811,7 @@ UpdateStatusFrame = function()
 		end
 	else
 		f.altSection:Hide()
-		f:SetHeight(f.baseHeight)
+		ResizeStatusFrame(f, f.baseHeight)
 	end
 end
 
@@ -3503,6 +4862,25 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 			f:Show()
 			UpdateStatusFrame()
 		end
+	elseif cmd == "quest" or cmd == "q" or cmd == "任务" or cmd == "地图" or cmd == "map" then
+		local sub = (arg or ""):lower()
+		if sub == "debug" or sub == "调试" then
+			if ns.QuestAdvisor and ns.QuestAdvisor.PrintDebug then
+				ns.QuestAdvisor.PrintDebug()
+			end
+		else
+			local f = TransmuteCDStatusFrame or CreateStatusFrame()
+			if f then
+				f.activeTab = "quest"
+				f._questSelectedKey = nil
+				f._questNeedsScrollReset = true
+				if f._questClearFilter then f._questClearFilter() end
+				if ns.QuestAdvisor then ns.QuestAdvisor.Invalidate(false) end
+				pcall(SyncAllFromGame)
+				f:Show()
+				UpdateStatusFrame()
+			end
+		end
 	elseif cmd == "arcanite" or cmd == "au" or cmd == "奥金" then
 		RecordCD("arcanite")
 	elseif cmd == "salt" or cmd == "盐" then
@@ -3515,6 +4893,34 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 		PlayAlertSound("warning")
 		ShowAlertPopup(GetCharKey(), "research", "pre", 119)
 		print(L("|cffffd154[转化CD]|r 已触发 2 分钟预警弹窗与报警音效测试。"))
+	elseif cmd == "skin" or cmd == "theme" or cmd == "皮肤" then
+		local sub = (arg or ""):lower()
+		if sub == "christmas" or sub == "xmas" or sub == "圣诞" or sub == "冬幕" then
+			SwitchTheme("christmas")
+		elseif sub == "classic" or sub == "dark" or sub == "暗金" or sub == "经典" then
+			SwitchTheme("classic")
+		else
+			SwitchTheme()
+		end
+		local f = TransmuteCDStatusFrame or CreateStatusFrame()
+		if f and not f:IsShown() then
+			f:Show()
+			UpdateStatusFrame()
+		end
+	elseif cmd == "xmas" or cmd == "christmas" or cmd == "圣诞" then
+		SwitchTheme("christmas")
+		local f = TransmuteCDStatusFrame or CreateStatusFrame()
+		if f and not f:IsShown() then
+			f:Show()
+			UpdateStatusFrame()
+		end
+	elseif cmd == "classic" or cmd == "暗金" then
+		SwitchTheme("classic")
+		local f = TransmuteCDStatusFrame or CreateStatusFrame()
+		if f and not f:IsShown() then
+			f:Show()
+			UpdateStatusFrame()
+		end
 	elseif cmd == "sound" or cmd == "mute" then
 		local s = GetSettings()
 		s.soundEnabled = not s.soundEnabled
@@ -3621,12 +5027,14 @@ SlashCmdList["TRANSMUTECD"] = function(msg)
 		print(L("|cffffd154[转化CD]|r 用法："))
 		print(L("  /tcd           显示/隐藏主面板"))
 		print(L("  /tcd prep      打开出门备品 & 拍卖行性价比Top3"))
+		print(L("  /tcd quest     按地图统计任务物品（quest debug 诊断）"))
 		print(L("  /tcd list      查看所有角色的CD状态"))
 		print(L("  /tcd arcanite  手动记录奥金锭CD"))
 		print(L("  /tcd salt      手动记录精炼石中盐CD"))
 		print(L("  /tcd mooncloth 手动记录月布CD"))
 		print(L("  /tcd research  手动记录潜心研究CD"))
 		print(L("  /tcd test      测试2分钟预警弹窗+报警音效"))
+		print(L("  /tcd skin      切换界面皮肤（暗金经典 / 冬幕圣诞；也可用 /tcd xmas 或 /tcd classic）"))
 		print(L("  /tcd sound     开启/关闭报警音效"))
 		print(L("  /tcd del 角色名 删除指定角色的旧记录"))
 		print(L("  /tcd reset     重置当前角色CD"))
@@ -3678,6 +5086,15 @@ local function UpdateMinimapButtonPosition()
 	minimapButton:SetPoint("CENTER", Minimap, "CENTER", math.cos(rad) * radius, math.sin(rad) * radius)
 end
 
+ApplyMinimapButtonTheme = function(t)
+	if not minimapButton or not t then return end
+	minimapButton:SetRoundedBgColor(t.minimapBg[1], t.minimapBg[2], t.minimapBg[3], t.minimapBg[4])
+	minimapButton:SetRoundedBorderColor(t.minimapBorder[1], t.minimapBorder[2], t.minimapBorder[3], t.minimapBorder[4])
+	if minimapButton.icon and t.emblemTexture then
+		minimapButton.icon:SetTexture(t.emblemTexture)
+	end
+end
+
 local function CreateMinimapButton()
 	if minimapButton then return minimapButton end
 	-- 必须挂在 Minimap 下（与 LibDBIcon 一致）：EllesmereUI 等小地图插件的「收纳」只扫描 Minimap 的子按钮，
@@ -3700,8 +5117,11 @@ local function CreateMinimapButton()
 	btn.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 
 	btn:SetScript("OnEnter", function(self)
-		self:SetRoundedBorderColor(1.0, 0.88, 0.42, 1.0)
-		self:SetRoundedBgColor(0.16, 0.13, 0.07, 0.98)
+		local t = GetTheme()
+		local hb = t and t.minimapHoverBd or { 1.0, 0.88, 0.42, 1.0 }
+		local hg = t and t.minimapHoverBg or { 0.16, 0.13, 0.07, 0.98 }
+		self:SetRoundedBorderColor(hb[1], hb[2], hb[3], hb[4])
+		self:SetRoundedBgColor(hg[1], hg[2], hg[3], hg[4])
 		GameTooltip:SetOwner(self, "ANCHOR_LEFT")
 		BuildCDTooltip(GameTooltip)
 		GameTooltip:AddLine(" ")
@@ -3710,8 +5130,11 @@ local function CreateMinimapButton()
 		GameTooltip:Show()
 	end)
 	btn:SetScript("OnLeave", function(self)
-		self:SetRoundedBorderColor(0.95, 0.76, 0.26, 0.92)
-		self:SetRoundedBgColor(0.08, 0.07, 0.05, 0.95)
+		local t = GetTheme()
+		local nb = t and t.minimapBorder or { 0.95, 0.76, 0.26, 0.92 }
+		local ng = t and t.minimapBg     or { 0.08, 0.07, 0.05, 0.95 }
+		self:SetRoundedBorderColor(nb[1], nb[2], nb[3], nb[4])
+		self:SetRoundedBgColor(ng[1], ng[2], ng[3], ng[4])
 		GameTooltip:Hide()
 	end)
 	btn:SetScript("OnClick", function(self, button)
@@ -3743,6 +5166,8 @@ local function CreateMinimapButton()
 		self._dragAt = GetTime()
 	end)
 	minimapButton = btn
+	local t = GetTheme()
+	if t then ApplyMinimapButtonTheme(t) end
 	return btn
 end
 
@@ -3797,7 +5222,7 @@ end
 local function CreateOptionsPanel()
 	if optionsPanel then return optionsPanel end
 	local p = CreateFrame("Frame", "TransmuteCDOptionsPanel", UIParent)
-	p:SetSize(560, 410)
+	p:SetSize(560, 440)
 	p:Hide()
 	p.name = "TransmuteCD"
 	optionsPanel = p
@@ -3854,6 +5279,10 @@ local function CreateOptionsPanel()
 		RefreshOptionsPanel()
 	end)
 
+	p.xmasChk = CreateOptionCheck(p, -240, L("启用「冬幕圣诞」皮肤（彩灯 / 飘雪 / 节日配色）"), function(on)
+		SwitchTheme(on and "christmas" or "classic")
+	end)
+
 	local syncBtn = CreateStyledButton(p, 150, 28, L("立即读取游戏内CD"), {
 		bg = { 0.08, 0.30, 0.19, 0.94 },
 		hover = { 0.12, 0.44, 0.28, 1.0 },
@@ -3861,7 +5290,7 @@ local function CreateOptionsPanel()
 		txt = { 0.84, 1.0, 0.90 },
 		fontSize = 11,
 	})
-	syncBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -248)
+	syncBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -278)
 	syncBtn.tooltipText = L("重新从游戏 API 读取当前角色正在冷却中的转化 / 研究")
 	syncBtn:SetScript("OnClick", function()
 		pcall(UpdatePlayerSkills)
@@ -3893,7 +5322,7 @@ local function CreateOptionsPanel()
 	end)
 
 	local tip = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	tip:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -292)
+	tip:SetPoint("TOPLEFT", p, "TOPLEFT", 20, -322)
 	tip:SetWidth(500)
 	tip:SetJustifyH("LEFT")
 	tip:SetTextColor(0.58, 0.62, 0.70)
@@ -3919,6 +5348,7 @@ RefreshOptionsPanel = function()
 	SetCheckState(p.showOnLoginChk, s.showOnLogin ~= false)
 	SetCheckState(p.soundChk, s.soundEnabled)
 	SetCheckState(p.buffChk, s.buffAlertEnabled == true)
+	SetCheckState(p.xmasChk, s.theme == "christmas")
 end
 
 OpenOptionsPanel = function()
@@ -4082,6 +5512,12 @@ local function Init()
 				end
 			end)
 		end
+		-- 预热任务物品数据：提前请求物品名称/图标/绑定信息，第一次打开「任务」页一次成型不闪烁
+		C_Timer.After(2, function()
+			if ns.QuestAdvisor and ns.QuestAdvisor.Prewarm then
+				pcall(ns.QuestAdvisor.Prewarm)
+			end
+		end)
 	end
 end
 

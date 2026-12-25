@@ -1295,3 +1295,751 @@ function Prep.Evaluate()
 		missingSummary = missingSummary,
 	}
 end
+
+-- ===================== 任务物品采购清单（2.8.0） =====================
+-- 固定目录：全艾泽拉斯各地图「需要从拍卖行购买的任务物品」按地图等级从高到低列出（不看角色有没有接该任务），
+-- 并联动 Auctionator 显示当前价格。所有 API 都做存在性判断 + pcall，旧客户端/受限环境不报错。
+local Quest = {}
+ns.QuestAdvisor = Quest
+
+local itemMetaCache = {}      -- itemID -> { name, quality, icon, classID, bindType }
+local itemInstantCache = {}   -- itemID -> { classID, icon }（GetItemInfoInstant，无需等服务器下发）
+local requestedItemData = {}  -- 已请求过物品数据加载的 itemID
+local nameIndex = nil         -- [本地化物品名] = itemID，由 Auctionator 价格库反查
+local nameIndexEmpty = false
+local questModelCache = nil
+local questModelAt = 0
+local pendingSince = nil      -- 首次发现「物品数据未加载」的时间（超时后照常出列表）
+local zoneMapIDsCache = nil   -- Zone 类型地图 ID 列表（反查任务地图用）
+local reverseMapCache = nil   -- questID -> uiMapID（由 C_QuestLog.GetQuestsOnMap 反查）
+local reverseMapAt = 0
+local questMapOnce = {}       -- questID -> uiMapID（本会话缓存）
+local catalogItemIDCache = {} -- [目录物品名] = itemID 或 false（查不到的缓存结果）
+
+local ITEM_DATA_WAIT_SECONDS = 1.6
+
+local function PublicBool(v)
+	if IsSecret(v) then return nil end
+	if v == true then return true end
+	if v == false then return false end
+	return nil
+end
+
+local function GetItemNameById(itemID)
+	if not itemID then return nil end
+	if C_Item and type(C_Item.GetItemNameByID) == "function" then
+		local ok, name = pcall(C_Item.GetItemNameByID, itemID)
+		name = ok and PublicString(name) or nil
+		if name then return name end
+	end
+	return nil
+end
+
+local function GetItemInfoSafe(itemID)
+	if not itemID then return nil end
+	local cached = itemMetaCache[itemID]
+	if cached then return cached end
+	local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+	if type(getInfo) ~= "function" then return nil end
+	local ok, name, link, quality, itemLevel, itemMinLevel, itemType, itemSubType, stackCount, equipLoc, texture, sellPrice, classID, subClassID, bindType = pcall(getInfo, itemID)
+	if ok and name then
+		local meta = {
+			name = PublicString(name),
+			link = PublicString(link),
+			quality = PublicNumber(quality),
+			icon = texture,
+			classID = PublicNumber(classID),
+			bindType = PublicNumber(bindType),
+		}
+		if meta.name then
+			itemMetaCache[itemID] = meta
+			return meta
+		end
+	end
+	if not requestedItemData[itemID] then
+		requestedItemData[itemID] = true
+		if C_Item and type(C_Item.RequestLoadItemDataByID) == "function" then
+			pcall(C_Item.RequestLoadItemDataByID, itemID)
+		end
+	end
+	return nil
+end
+
+-- 客户端本地就能拿到的物品基础信息（类别 / 图标），不用等服务器下发，用来立刻排除任务物品
+local function GetItemInfoInstantSafe(itemID)
+	if not itemID then return nil end
+	local cached = itemInstantCache[itemID]
+	if cached then return cached end
+	local fn = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+	if type(fn) ~= "function" then return nil end
+	local ok, id, itemType, itemSubType, itemEquipLoc, icon, classID = pcall(fn, itemID)
+	id = ok and PublicNumber(id) or nil
+	if id then
+		local inst = { id = id, classID = PublicNumber(classID), icon = icon }
+		itemInstantCache[itemID] = inst
+		return inst
+	end
+	return nil
+end
+
+-- 用 Auctionator 价格库里的物品 ID 反查本地化物品名，建立「名字 -> itemID」索引（只建一次）
+local function BuildNameIndex()
+	local idx, count = {}, 0
+	local seenID = {}
+	local db = Auctionator and Auctionator.Database and Auctionator.Database.db
+	if type(db) == "table" then
+		for key, entry in pairs(db) do
+			if type(entry) == "table" then
+				local id
+				if type(key) == "string" then
+					id = tonumber(key:match("^(%d+)"))
+				elseif type(key) == "number" then
+					id = key
+				end
+				if id and not seenID[id] then
+					seenID[id] = true
+					local name = GetItemNameById(id)
+					if name and idx[name] == nil then
+						idx[name] = id
+						count = count + 1
+					end
+				end
+			end
+		end
+	end
+	nameIndex = idx
+	nameIndexEmpty = (count == 0)
+	return idx
+end
+
+local function NormalizeObjectiveName(name)
+	if type(name) ~= "string" then return nil end
+	name = name:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+	name = name:gsub("^%s+", ""):gsub("%s+$", "")
+	-- 只按完整 UTF-8 字符去尾部标点（Lua 字符集按字节匹配，不能把全角符号塞进 [...]）
+	for _ = 1, 3 do
+		local before = name
+		name = name:gsub("：$", ""):gsub("。$", ""):gsub("[:%.]+$", ""):gsub("%s+$", "")
+		if name == before then break end
+	end
+	if name == "" then return nil end
+	return name
+end
+
+local function LookupItemByName(name)
+	if not name then return nil end
+	local found
+	local api = C_Item and C_Item.GetItemIDForItemInfo
+	if type(api) == "function" then
+		local ok, res = pcall(api, name)
+		res = ok and PublicNumber(res) or nil
+		if res and res > 0 then
+			local real = GetItemNameById(res)
+			if not real or real == name then found = res end
+		end
+	end
+	if not found and type(GetItemInfo) == "function" then
+		-- 旧接口兜底：部分客户端只认英文名/已缓存物品，失败就继续往下
+		local ok, infoName, link = pcall(GetItemInfo, name)
+		if ok and type(link) == "string" then
+			local id = tonumber(link:match("|Hitem:(%d+)"))
+			if id and id > 0 then
+				local real = GetItemNameById(id)
+				if not real or real == name then found = id end
+			end
+		end
+	end
+	if not found then
+		if not nameIndex then pcall(BuildNameIndex) end
+		if nameIndex then found = nameIndex[name] end
+	end
+	return found
+end
+
+-- 判断一个任务物品能否在拍卖行购买：
+--   返回 buyable(true/false/nil=数据未加载完待定), reason("bound"/"quest"/"unknown"/nil), pending(bool)
+--   有 Auctionator 价格一定可购；否则按绑定类型 / 类别判断：
+--   bindType 1=拾取绑定, 4/5=任务物品；classID 12=任务物品
+local function ClassifyItem(itemID, price, meta, inst)
+	if not itemID then return false, "unknown", false end
+	if price and price > 0 then
+		if meta == nil and not (inst and inst.classID == 12) then
+			return true, nil, true -- 有价但物品数据还没到：先算可购，等数据补名称/图标
+		end
+		return true, nil, false
+	end
+	if meta then
+		if meta.classID == 12 then return false, "quest", false end
+		if meta.bindType == 1 then return false, "bound", false end
+		if meta.bindType == 4 or meta.bindType == 5 then return false, "quest", false end
+		return true, nil, false
+	end
+	if inst and inst.classID == 12 then return false, "quest", false end
+	if inst then
+		return nil, nil, true -- 只知道类别、还不知道绑定类型，等 GetItemInfo
+	end
+	return nil, nil, true
+end
+
+local function IsAuctionableItem(itemID, price)
+	if not itemID then return false end
+	local buyable, _, pending = ClassifyItem(itemID, price, GetItemInfoSafe(itemID), GetItemInfoInstantSafe(itemID))
+	if pending then return false end
+	return buyable == true
+end
+
+-- 枚举所有 Zone 类型的地图 ID（只建一次；用于 GetQuestsOnMap 反向查任务所属地图）
+local function GetZoneMapIDs()
+	if zoneMapIDsCache then return zoneMapIDsCache end
+	local ids, seen = {}, {}
+	local function add(id)
+		id = PublicNumber(id)
+		if id and id > 0 and not seen[id] then
+			seen[id] = true
+			ids[#ids + 1] = id
+		end
+	end
+	if C_Map and type(C_Map.GetMapChildrenInfo) == "function" then
+		for _, root in ipairs({ 0, 946 }) do
+			local ok, children = pcall(C_Map.GetMapChildrenInfo, root, 3, true)
+			if ok and type(children) == "table" then
+				for _, ch in ipairs(children) do
+					if type(ch) == "table" and PublicNumber(ch.mapType) == 3 then
+						add(ch.mapID)
+					end
+				end
+			end
+		end
+	end
+	if #ids == 0 and C_Map and type(C_Map.GetMapInfo) == "function" then
+		-- 兜底：枚举 uiMapID，只保留 Zone 类型
+		for id = 1, 3200 do
+			local ok, info = pcall(C_Map.GetMapInfo, id)
+			if ok and type(info) == "table" and PublicNumber(info.mapType) == 3 then
+				add(id)
+			end
+		end
+	end
+	zoneMapIDsCache = ids
+	return ids
+end
+
+-- 反查：遍历各地图的任务 POI 列表，找到 questID 所在的地图（GetQuestsOnMap 只含玩家日志里的任务）
+local function FindQuestMapByReverseScan(questID)
+	local now = (type(GetTime) == "function" and GetTime()) or 0
+	if not reverseMapCache or (now - reverseMapAt) > 20 then
+		local index = {}
+		if C_QuestLog and type(C_QuestLog.GetQuestsOnMap) == "function" then
+			for _, mapID in ipairs(GetZoneMapIDs()) do
+				local ok, quests = pcall(C_QuestLog.GetQuestsOnMap, mapID)
+				if ok and type(quests) == "table" then
+					for key, q in pairs(quests) do
+						if type(q) == "table" then
+							local qid = PublicNumber(q.questID)
+							if qid and qid > 0 and index[qid] == nil then
+								local qmap = PublicNumber(q.mapID)
+								index[qid] = (qmap and qmap > 0) and qmap or mapID
+							end
+						elseif type(key) == "number" and type(q) == "number" and key > 0 then
+							if index[key] == nil then index[key] = mapID end
+						end
+					end
+				end
+			end
+		end
+		reverseMapCache = index
+		reverseMapAt = now
+	end
+	return reverseMapCache[questID]
+end
+
+-- 解析收集类目标文本：
+--   "亚麻布: 3/10" / "亚麻布：3/10" / "3/10 亚麻布" / "Collect 10 Linen Cloth" / "收集 10 个亚麻布"
+local function ParseItemObjective(text, numFulfilled, numRequired)
+	local raw = PublicString(text)
+	if not raw then return nil end
+	local t = raw:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+	t = t:gsub("：", ":"):gsub("／", "/")
+	t = t:gsub("^%s+", ""):gsub("%s+$", "")
+	if t == "" then return nil end
+
+	local name, f, r
+	local a, b, c = t:match("^(.-)%s*:%s*(%d+)%s*/%s*(%d+)%s*$")
+	if a then
+		name, f, r = a, tonumber(b), tonumber(c)
+	else
+		local f1, r1, n1 = t:match("^(%d+)%s*/%s*(%d+)%s+(.+)$")
+		if f1 then name, f, r = n1, tonumber(f1), tonumber(r1) end
+	end
+	if not name then
+		local stripped = t
+		stripped = stripped:gsub("^[Cc]ollect%s+%d+%s+", "")
+		stripped = stripped:gsub("^[Gg]ather%s+%d+%s+", "")
+		stripped = stripped:gsub("^[Oo]btain%s+%d+%s+", "")
+		stripped = stripped:gsub("^[Bb]ring%s+%d+%s+", "")
+		stripped = stripped:gsub("^收集%s*%d+%s*个?%s*", "")
+		stripped = stripped:gsub("^获得%s*%d+%s*个?%s*", "")
+		stripped = stripped:gsub("^带回%s*%d+%s*个?%s*", "")
+		name = stripped
+	end
+	name = NormalizeObjectiveName(name)
+	if not name then return nil end
+
+	local fulfilled = PublicNumber(numFulfilled) or f or 0
+	local required = PublicNumber(numRequired) or r or 0
+	return name, fulfilled, required
+end
+
+-- 任务所属地图：依次尝试多个官方来源，最后用任务日志表头 / GetQuestsOnMap 反查兜底
+local function ResolveQuestMap(questID)
+	local mapID
+	local function tryID(v)
+		v = PublicNumber(v)
+		if v and v > 0 and not mapID then mapID = v end
+	end
+	if type(GetQuestUiMapID) == "function" then
+		local ok, v = pcall(GetQuestUiMapID, questID)
+		if ok then tryID(v) end
+	end
+	if not mapID and C_TaskQuest and type(C_TaskQuest.GetQuestZoneID) == "function" then
+		local ok, v = pcall(C_TaskQuest.GetQuestZoneID, questID)
+		if ok then tryID(v) end
+	end
+	if not mapID and C_QuestLog and type(C_QuestLog.GetQuestAdditionalHighlights) == "function" then
+		local ok, v = pcall(C_QuestLog.GetQuestAdditionalHighlights, questID)
+		if ok then tryID(v) end
+	end
+	if not mapID and C_QuestLog and type(C_QuestLog.GetNextWaypoint) == "function" then
+		local ok, v = pcall(C_QuestLog.GetNextWaypoint, questID)
+		if ok then tryID(v) end
+	end
+	if not mapID and questMapOnce[questID] then mapID = questMapOnce[questID] end
+	if not mapID then
+		local ok, v = pcall(FindQuestMapByReverseScan, questID)
+		v = ok and PublicNumber(v) or nil
+		if v and v > 0 then
+			mapID = v
+			questMapOnce[questID] = v
+		end
+	end
+	local name
+	if mapID and C_Map and type(C_Map.GetMapInfo) == "function" then
+		local ok, info = pcall(C_Map.GetMapInfo, mapID)
+		if ok and type(info) == "table" then
+			name = PublicString(info.name)
+		end
+	end
+	if not name then
+		-- 最后兜底：任务日志的表头就是按区域/地图分组的，用表头标题当地图名
+		local QL = C_QuestLog
+		if QL and type(QL.GetHeaderIndexForQuest) == "function" and type(QL.GetInfo) == "function" then
+			local okH, hidx = pcall(QL.GetHeaderIndexForQuest, questID)
+			hidx = okH and PublicNumber(hidx) or nil
+			if hidx and hidx > 0 then
+				local okI, hinfo = pcall(QL.GetInfo, hidx)
+				if okI and type(hinfo) == "table" then
+					local hname = PublicString(hinfo.title)
+					if hname and hname ~= "" then name = hname end
+				end
+			end
+		end
+	end
+	return mapID, name
+end
+
+-- ============================================================================
+-- 任务可购买物品目录（按地图等级从高到低）
+-- 数据来源：wowhandbook《魔兽世界：无限》各地区「拍卖行采购清单」（含无限服新增任务如「收割傀儡被收割」）、
+--           17173《立即在拍卖行购买这些物品》（TBC 前夕任务购物清单）等公开攻略整理。
+-- 只收录「可以交易、需要提前去拍卖行买」的任务物品；拾取绑定 / 任务专属掉落不收录。
+-- 不用管角色有没有接这个任务：这是「全艾泽拉斯有哪些地图、哪些任务要买什么」的固定清单。
+-- 每张地图：name=地图名, minLevel/maxLevel=地图等级范围, quests={ {title=任务名, items={ {name=物品名, need=数量} }} }
+-- 地图列表按 maxLevel 从高到低排，同 maxLevel 再按 minLevel 从高到低。
+-- ============================================================================
+local QUEST_ITEM_CATALOG = {
+	{ name = "东瘟疫之地", minLevel = 54, maxLevel = 59, quests = {
+		{ title = "要求太多了", items = {
+			{ name = "瑟银锭", need = 2 },
+			{ name = "金棒", need = 1 },
+			{ name = "高效炸弹", need = 8 },
+			{ name = "不稳定的触发器", need = 8 },
+		} },
+	} },
+	{ name = "辛特兰", minLevel = 41, maxLevel = 56, quests = {
+		{ title = "巨魔部族项链", items = {
+			{ name = "巨魔部族项链", need = 5 },
+		} },
+		{ title = "又一个给蛮锤部族的警告", items = {
+			{ name = "细长的狮鹫羽毛", need = 10 },
+		} },
+	} },
+	{ name = "安戈洛环形山", minLevel = 48, maxLevel = 55, quests = {
+		{ title = "能量水晶", items = {
+			{ name = "红色能量水晶", need = 7 },
+			{ name = "蓝色能量水晶", need = 7 },
+			{ name = "绿色能量水晶", need = 7 },
+			{ name = "黄色能量水晶", need = 7 },
+		} },
+		{ title = "寻找 A-Me 01", items = {
+			{ name = "秘银外壳", need = 1 },
+		} },
+		{ title = "安戈洛的泥土（达纳苏斯/雷霆崖接）", items = {
+			{ name = "安戈洛的泥土", need = 20 },
+		} },
+	} },
+	{ name = "诅咒之地", minLevel = 45, maxLevel = 55, quests = {
+		{ title = "秃鹫的活力", items = {
+			{ name = "秃鹫的胗", need = 10 },
+			{ name = "大口咬噬者的颚骨", need = 2 },
+		} },
+		{ title = "蜥蜴的咬噬", items = {
+			{ name = "蜥蜴的大脑", need = 10 },
+			{ name = "秃鹫的胗", need = 2 },
+		} },
+		{ title = "野猪的活力", items = {
+			{ name = "野猪肺", need = 6 },
+			{ name = "蝎子的钳子", need = 6 },
+			{ name = "蜥蜴的大脑", need = 1 },
+		} },
+		{ title = "决定性的打击", items = {
+			{ name = "蝎子的钳子", need = 3 },
+			{ name = "秃鹫的胗", need = 2 },
+			{ name = "野猪肺", need = 1 },
+		} },
+		{ title = "积少成多", items = {
+			{ name = "不完美的德拉诺水晶碎片", need = 1 },
+		} },
+		{ title = "一切为了库米沙", items = {
+			{ name = "无瑕的德拉诺水晶球", need = 1 },
+		} },
+	} },
+	{ name = "费伍德森林", minLevel = 47, maxLevel = 54, quests = {
+		{ title = "符文布（木喉要塞的梅罗什）", items = {
+			{ name = "符文布", need = 30 },
+		} },
+	} },
+	{ name = "灼热峡谷", minLevel = 43, maxLevel = 50, quests = {
+		{ title = "被抓住了！", items = {
+			{ name = "丝绸", need = 15 },
+		} },
+	} },
+	{ name = "塔纳利斯", minLevel = 40, maxLevel = 50, quests = {
+		{ title = "悬赏水袋", items = {
+			{ name = "废土水袋", need = 5 },
+		} },
+	} },
+	{ name = "荆棘谷", minLevel = 30, maxLevel = 50, quests = {
+		{ title = "库尔森的药物", items = {
+			{ name = "密林药剂", need = 7 },
+		} },
+		{ title = "克拉兹克的要求", items = {
+			{ name = "次级血石矿", need = 4 },
+		} },
+		{ title = "荆棘谷热", items = {
+			{ name = "大猩猩的牙齿", need = 10 },
+		} },
+		{ title = "舒心龟汤", items = {
+			{ name = "海龟肉", need = 10 },
+			{ name = "舒心草", need = 1 },
+		} },
+		{ title = "荆棘谷的青山", items = {
+			{ name = "荆棘谷的青山（书页 1/4/6/8/10/11/14/16/18/20/21/24/25/26/27）", need = 15 },
+		} },
+	} },
+	{ name = "荒芜之地", minLevel = 36, maxLevel = 45, quests = {
+		{ title = "烧烤秃鹰翅膀", items = {
+			{ name = "秃鹫的翅膀", need = 4 },
+		} },
+		{ title = "潜水采珍珠", items = {
+			{ name = "蓝珍珠", need = 9 },
+		} },
+	} },
+	{ name = "尘泥沼泽", minLevel = 36, maxLevel = 43, quests = {
+		{ title = "舒心草", items = {
+			{ name = "舒心草", need = 3 },
+		} },
+		{ title = "加尔的剑", items = {
+			{ name = "月钢宽剑", need = 1 },
+		} },
+	} },
+	{ name = "希尔斯布莱德丘陵", minLevel = 20, maxLevel = 31, quests = {
+		{ title = "海龟汤", items = {
+			{ name = "海龟肉", need = 10 },
+		} },
+		{ title = "舒心龟汤", items = {
+			{ name = "舒心草", need = 1 },
+		} },
+		{ title = "仆从瓦里克", items = {
+			{ name = "南海镇烈酒", need = 1 },
+		} },
+	} },
+	{ name = "湿地", minLevel = 20, maxLevel = 30, quests = {
+		{ title = "第三舰队", items = {
+			{ name = "壶装矮人蜜酒", need = 1 },
+		} },
+	} },
+	{ name = "暮色森林", minLevel = 19, maxLevel = 30, quests = {
+		{ title = "仰望星空", items = {
+			{ name = "青铜管", need = 1 },
+		} },
+	} },
+	{ name = "赤脊山", minLevel = 15, maxLevel = 25, quests = {
+		{ title = "鱼人偷猎者", items = {
+			{ name = "鱼人的鳍", need = 8 },
+		} },
+		{ title = "赤脊山炖肉", items = {
+			{ name = "硬秃鹫肉", need = 5 },
+			{ name = "香脆蜘蛛肉", need = 5 },
+		} },
+	} },
+	{ name = "贫瘠之地", minLevel = 10, maxLevel = 25, quests = {
+		{ title = "狂暴的镰爪龙", items = {
+			{ name = "赤鳞迅猛龙的羽毛", need = 3 },
+		} },
+		{ title = "阿迦玛甘的血岩碎片", items = {
+			{ name = "血岩碎片", need = 1 },
+		} },
+	} },
+	{ name = "黑海岸", minLevel = 11, maxLevel = 19, quests = {
+		{ title = "钓鱼世家", items = {
+			{ name = "黑海岸石斑鱼", need = 6 },
+		} },
+	} },
+	{ name = "洛克莫丹", minLevel = 10, maxLevel = 18, quests = {
+		{ title = "塞尔萨玛血肠", items = {
+			{ name = "猪大肠", need = 3 },
+			{ name = "熊肉", need = 3 },
+			{ name = "蜘蛛的毒液", need = 3 },
+		} },
+		{ title = "捕猎鳄鱼", items = {
+			{ name = "鳄鱼肉", need = 5 },
+		} },
+	} },
+	{ name = "西部荒野", minLevel = 9, maxLevel = 18, quests = {
+		{ title = "杂味炖肉", items = {
+			{ name = "秃鹫肉条", need = 3 },
+			{ name = "鱼人的眼球", need = 3 },
+			{ name = "血牙野猪的头", need = 3 },
+			{ name = "秋葵", need = 3 },
+		} },
+		{ title = "猪肝馅饼", items = {
+			{ name = "血牙野猪的肝", need = 8 },
+		} },
+		{ title = "长明的灯塔", items = {
+			{ name = "灯油", need = 5 },
+		} },
+		{ title = "收割傀儡被收割（无限版新增）", items = {
+			{ name = "魔像同位弹簧", need = 14 },
+		} },
+	} },
+	{ name = "艾尔文森林", minLevel = 1, maxLevel = 10, quests = {
+		{ title = "比利的馅饼", items = {
+			{ name = "大块野猪肉", need = 4 },
+		} },
+	} },
+}
+
+-- 解析目录物品名 -> itemID 的缓存：成功或「索引已建好但确实查不到」才缓存，避免索引没建好时把失败结果钉死
+local function ResolveCatalogItemID(name)
+	local cached = catalogItemIDCache[name]
+	if cached ~= nil then
+		if cached == false then return nil end
+		return cached
+	end
+	local itemID = LookupItemByName(name)
+	if itemID then
+		catalogItemIDCache[name] = itemID
+		return itemID
+	end
+	if nameIndex ~= nil then catalogItemIDCache[name] = false end
+	return nil
+end
+
+-- 构建静态目录（全艾泽拉斯地图 → 任务 → 可购物品），并联动 Auctionator 价格 / 背包数量
+function Quest.Scan()
+	local now = (type(GetTime) == "function" and GetTime()) or 0
+	local res = {
+		maps = {}, mapCount = 0, questCount = 0,
+		itemCount = 0, pricedCount = 0, unpricedCount = 0, blockedCount = 0, totalCost = 0,
+		catalog = true,
+		hasAH = Prep.HasPriceSource() and Auctionator ~= nil and Auctionator.Database ~= nil,
+		hasDB = false,
+		pending = false, pendingCount = 0,
+		scannedAt = (type(time) == "function" and time()) or 0,
+	}
+
+	local db = Auctionator and Auctionator.Database and Auctionator.Database.db
+	if type(db) == "table" and next(db) ~= nil then res.hasDB = true end
+
+	if not nameIndex or (nameIndexEmpty and res.hasDB) then
+		pcall(BuildNameIndex)
+	end
+
+	local pendingCount = 0
+	local orderedMaps = {}
+
+	for _, cat in ipairs(QUEST_ITEM_CATALOG) do
+		local map = {
+			key = "cat:" .. cat.name,
+			name = cat.name,
+			minLevel = cat.minLevel, maxLevel = cat.maxLevel,
+			quests = {}, questCount = 0, itemCount = 0,
+			pricedCount = 0, unpricedCount = 0, blockedCount = 0, totalCost = 0,
+			searchParts = {},
+		}
+		map.searchParts[#map.searchParts + 1] = tostring(cat.name):lower()
+		for _, cq in ipairs(cat.quests) do
+			local items = {}
+			local qItemCount, qPriced, qUnpriced, qCost = 0, 0, 0, 0
+			for _, ci in ipairs(cq.items) do
+				local need = ci.need or 1
+				local itemID = ResolveCatalogItemID(ci.name)
+				local price = itemID and Prep.GetAHPrice(itemID) or 0
+				local meta = itemID and GetItemInfoSafe(itemID) or nil
+				local inst = itemID and GetItemInfoInstantSafe(itemID) or nil
+				if itemID and not meta then
+					pendingCount = pendingCount + 1 -- 物品数据还在异步加载
+				end
+
+				local item = {
+					itemID = itemID,
+					name = ci.name,
+					searchName = ci.name,
+					icon = (meta and meta.icon) or (inst and inst.icon) or (itemID and GetItemIconSafe(itemID)) or nil,
+					quality = meta and meta.quality or nil,
+					fulfilled = 0, required = 0,
+					owned = itemID and GetBagCount(itemID) or 0,
+					need = need,
+					price = price > 0 and price or 0,
+					total = price > 0 and (price * need) or nil,
+					buyable = true, blockReason = nil,
+				}
+				items[#items + 1] = item
+				map.searchParts[#map.searchParts + 1] = tostring(ci.name):lower()
+				qItemCount = qItemCount + 1
+				if item.price > 0 then
+					qPriced = qPriced + 1
+					qCost = qCost + item.total
+				else
+					qUnpriced = qUnpriced + 1
+				end
+			end
+			if #items > 0 then
+				map.searchParts[#map.searchParts + 1] = tostring(cq.title):lower()
+				map.quests[#map.quests + 1] = {
+					questID = 0, title = cq.title, level = 0, items = items,
+					buyableCount = #items, blockedCount = 0,
+				}
+				map.questCount = map.questCount + 1
+				map.itemCount = map.itemCount + qItemCount
+				map.pricedCount = map.pricedCount + qPriced
+				map.unpricedCount = map.unpricedCount + qUnpriced
+				map.totalCost = map.totalCost + qCost
+				res.questCount = res.questCount + 1
+				res.itemCount = res.itemCount + qItemCount
+				res.pricedCount = res.pricedCount + qPriced
+				res.unpricedCount = res.unpricedCount + qUnpriced
+				res.totalCost = res.totalCost + qCost
+			end
+		end
+		map.searchText = table.concat(map.searchParts, "\n")
+		map.searchParts = nil
+		orderedMaps[#orderedMaps + 1] = map
+	end
+
+	-- 物品数据还在异步加载时先等一小会儿（最多 1.6 秒），让列表一次成型而不是一件一件往外跳
+	if pendingCount > 0 then
+		if not pendingSince then pendingSince = now end
+		if (now - pendingSince) < ITEM_DATA_WAIT_SECONDS then
+			res.pending = true
+			res.pendingCount = pendingCount
+			return res
+		end
+	else
+		pendingSince = nil
+	end
+
+	-- 地图按地图等级从高到低排序（同最高等级按最低等级、名称）
+	table.sort(orderedMaps, function(a, b)
+		local al, bl = a.maxLevel or 0, b.maxLevel or 0
+		if al ~= bl then return al > bl end
+		local amin, bmin = a.minLevel or 0, b.minLevel or 0
+		if amin ~= bmin then return amin > bmin end
+		return tostring(a.name) < tostring(b.name)
+	end)
+
+	res.maps = orderedMaps
+	res.mapCount = #orderedMaps
+	if pendingCount == 0 then pendingSince = nil end
+	return res
+end
+
+-- 短缓存：面板每秒刷新时不必反复读任务日志（等待物品数据时 0.2 秒，其他 0.8 秒）
+function Quest.GetModel(force)
+	local now = (type(GetTime) == "function" and GetTime()) or 0
+	local ttl = (questModelCache and questModelCache.pending) and 0.2 or 0.8
+	if force or not questModelCache or (now - questModelAt) > ttl then
+		questModelCache = Quest.Scan()
+		questModelAt = now
+	end
+	return questModelCache
+end
+
+-- 登录后预热：提前请求任务物品数据并建好索引，第一次打开「任务」页就能一次成型、不闪烁
+function Quest.Prewarm()
+	local ok, res = pcall(Quest.GetModel, false)
+	return ok and res or nil
+end
+
+function Quest.Invalidate(rebuildIndex)
+	if rebuildIndex then
+		nameIndex = nil
+		nameIndexEmpty = false
+		requestedItemData = {}
+		catalogItemIDCache = {}
+		zoneMapIDsCache = nil
+		reverseMapCache = nil
+		reverseMapAt = 0
+		questMapOnce = {}
+	end
+	questModelCache = nil
+	questModelAt = 0
+end
+
+-- /tcd quest debug：逐条打印目录物品的名字解析 / 价格结果，便于排查物品名对不上的条目
+function Quest.GetDebugReport()
+	local lines = {}
+	local db = Auctionator and Auctionator.Database and Auctionator.Database.db
+	local dbCount, idxCount = 0, 0
+	if type(db) == "table" then for _ in pairs(db) do dbCount = dbCount + 1 end end
+	if type(nameIndex) == "table" then for _ in pairs(nameIndex) do idxCount = idxCount + 1 end end
+	lines[#lines + 1] = string.format("  Auctionator: api=%s dbKeys=%d nameIndex=%d",
+		Prep.HasPriceSource() and "yes" or "no", dbCount, idxCount)
+	lines[#lines + 1] = string.format("  采购目录：%d 张地图（按地图等级从高到低）", #QUEST_ITEM_CATALOG)
+	local missing, total = 0, 0
+	for _, cat in ipairs(QUEST_ITEM_CATALOG) do
+		lines[#lines + 1] = string.format("  [%s] lv=%d-%d 任务=%d", cat.name, cat.minLevel, cat.maxLevel, #cat.quests)
+		for _, cq in ipairs(cat.quests) do
+			for _, ci in ipairs(cq.items) do
+				total = total + 1
+				local itemID = LookupItemByName(ci.name)
+				local price = itemID and Prep.GetAHPrice(itemID) or nil
+				if not itemID then missing = missing + 1 end
+				lines[#lines + 1] = string.format("      %s x%d | %s | id=%s price=%s",
+					ci.name, ci.need or 1, cq.title, tostring(itemID), tostring(price))
+			end
+		end
+	end
+	lines[#lines + 1] = string.format("  共 %d 项，未匹配到物品 ID：%d 项（多为译名/新物品差异，不影响清单显示）", total, missing)
+	return lines
+end
+
+function Quest.PrintDebug()
+	local ok, lines = pcall(Quest.GetDebugReport)
+	print(L("|cffffd154[转化CD]|r 任务物品诊断（/tcd quest debug）："))
+	if ok and type(lines) == "table" then
+		for _, line in ipairs(lines) do print(line) end
+	else
+		print("  debug failed: " .. tostring(lines))
+	end
+end

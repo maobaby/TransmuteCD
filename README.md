@@ -1,8 +1,8 @@
 # TransmuteCD · 健忘助手
 
-魔兽世界 **无限服（WoW Forever，正式服框架 build 16001）** 专用的一站式「防健忘」插件：**转化冷却监控**、**战斗中缺增益报警**、**出门备品 / 团本必备推荐**，联动 Auctionator 一键比价补货。
+魔兽世界 **无限服（WoW Forever，正式服框架 build 16001）** 专用的一站式「防健忘」插件：**转化冷却监控**、**战斗中缺增益报警**、**出门备品 / 团本必备推荐**、**任务物品采购清单（按地图等级排列，联动 Auctionator 实时价格）**、**现代暗璃界面 + 可选「冬幕圣诞」皮肤**；联动 Auctionator 一键比价补货。
 
-> **TransmuteCD** is an all-in-one "don't-forget" helper for **WoW: Forever**: Arcanite Bar / Refined Deeprock Salt / Mooncloth / Focused Research cooldown tracking with 2-minute alerts, optional in-combat missing-buff alerts (auras, shouts, poisons), and role-/spec-/level-aware travel & raid consumable planners with Auctionator price checks. The UI follows your client language: Chinese clients get Chinese, all other locales get English.
+> **TransmuteCD** is an all-in-one "don't-forget" helper for **WoW: Forever**: Arcanite Bar / Refined Deeprock Salt / Mooncloth / Focused Research cooldown tracking with 2-minute alerts, optional in-combat missing-buff alerts (auras, shouts, poisons), role-/spec-/level-aware travel & raid consumable planners with Auctionator price checks, a quest-item helper that lists AH-buyable quest items with live prices grouped by map, and a modern dark-glass UI with an optional Winter Veil (Christmas) skin. The UI follows your client language: Chinese clients get Chinese, all other locales get English.
 
 长冷却总在你不经意时转好，增益总在开打后才发现没挂，进本前又总要翻攻略凑药水——这个插件就是把这些「容易忘」的事全替你记着。
 
@@ -60,10 +60,35 @@
 - **不满 60 级整段隐藏**；满级后仍按条目需要等级过滤
 - 纳入「一键补齐」与登录缺口提醒
 
-### 五、界面、入口与设置
-- **暗金主面板**：冷却卡片 + 多角色总览 + 出门备品三个视图，可拖动并记住位置
-- **小地图按钮**：可拖动，左键开关面板、右键打开设置，可在设置中隐藏
-- **设置页**：ESC → 插件 → TransmuteCD（或 `/tcd options`），可开关小地图按钮、报警音效、战斗中缺增益报警，设置上线 / 重载自动打开主面板，还可「立即读取游戏内 CD」「测试预警弹窗」
+### 五、任务物品采购清单（2.8 新增，顶栏「任务」/ `/tcd quest`）
+提前知道哪张地图要买什么，出门前在城里一次买齐，别等到了地方再换小号折腾邮箱。**不用管你接没接这个任务，清单是固定的**。
+
+- **全部要买任务物品的地图，按地图等级从高到低**：内置采购目录（19 张地图 / 41 个任务 / 60 项物品，整理自公开攻略），按地图等级（如 `43-50级`）从高到低排列；每张地图显示件数与合计
+- **点地图行看采购清单**：点任意地图行进入该地图详情，列出可以在拍卖行买到的任务物品（按任务分组，显示 `名称 ×数量` 与合计价）；点顶部「← 返回全部地图」回到地图列表
+- **搜索筛选**：顶部搜索框在地图列表按地图 / 任务 / 物品名筛地图，在地图详情按任务 / 物品名筛条目；右侧「×」清空
+- **联动 Auctionator 实时价格**：每件物品显示按数量算好的合计价，汇总行显示全部地图合计；没扫到价格的标「待扫AH」，背包已有的显示「(已有 N)」
+- **点行即搜**：打开拍卖行后左键点击物品行，按数量精准搜索；悬停显示物品详情、拍卖行单价与预计合计
+- **不闪不跳**：首次打开先等物品数据加载齐再一次成型；之后每秒刷新只在数据变化时重排，高度变化时保持面板顶边不动
+- **滚轮滚动**：地图或物品多时列表限高滚动；右键面板照常隐藏
+- **诊断**：`/tcd quest debug` 逐条输出目录共多少张地图、每个物品名字是否匹配到 ID 与价格
+
+### 六、界面美化与「冬幕圣诞」可选皮肤（2.8 新增）
+整个界面重做为现代暗璃质感，并附带一套可随时切换的圣诞皮肤（两套皮肤共用同一套布局与数据）。
+
+- **现代暗璃视觉**：全界面（主面板、CD 卡片、备品卡片、按钮、设置下拉菜单、搜索框、预警弹窗、小地图图标）统一为 1px 极细微光边框 + 柔光外阴影 + 玻璃高光按钮；进度条加高到 6px 并带高光与圆形柔光前端
+- **插画头图与精简顶栏**：去掉左上角旧图标 / 标题 / 角色名，改为 1:1 全幅自定义插画头图（悬停仍可看角色名、版本号与拖动 / 右键隐藏提示）；进入「备品 / 任务」时左上显示上下文小胶囊；主面板宽 436、顶栏高 56，底栏提示不再折行
+- **「暗金经典」皮肤（默认）**：黑曜靛蓝暗璃底纹 + 金色炼金星盘头图 + 鎏金四角角花 + 顶栏星尘微光
+- **「冬幕圣诞」皮肤（可选）**：冬夜雪景松林底图 + 霜覆松枝与 3D 彩球头图 + 3 层视差旋转冰晶雪花 + 顶部柔和光斑彩灯 + 冬青红果角花 + 顶部与卡片积雪檐边；主面板、预警弹窗、设置菜单、出门备品、任务清单、左下角增益报警按钮与小地图图标全套联动（切回暗金或隐藏面板时自动停动画，不占 CPU）
+- **实时换肤（自动保存）**：顶栏最左的 `圣诞 / 暗金` 按钮、`设置` 下拉菜单第 4 项「界面皮肤」、ESC 设置页勾选「启用『冬幕圣诞』皮肤」，或斜杠命令 `/tcd skin`（`/tcd xmas` / `/tcd classic`）——切换无需 `/reload`
+- **首次更新提示**：本版新增了 `Media/` 贴图目录（12 张 32 位 RGBA 贴图），游戏只在启动时索引新贴图，**更新后请完整重启一次游戏客户端**（仅 `/reload` 不会加载新图片）
+
+### 七、界面、入口与设置
+- **界面皮肤**：默认「暗金经典」，可实时切换到「冬幕圣诞」（见上一节）
+- **主面板**：冷却卡片 + 多角色总览 + 出门备品 + 任务物品四个视图，可拖动并记住位置
+- **顶栏按钮**：从左到右 `圣诞 / 暗金`、`任务`、`备品`、`设置`、`×`；「备品」「任务」点一下进入对应视图、再点返回
+- **「设置」下拉菜单**：原「收起 / 测试 / 音效」合并到这里——多角色总览展开/收起、测试预警弹窗、报警音效开/关、切换界面皮肤、打开设置页…；多角色有就绪时按钮带绿点，点菜单外任意处关闭
+- **小地图按钮**：可拖动，左键开关面板、右键打开设置，可在设置中隐藏；图标随皮肤同步换装
+- **设置页**：ESC → 插件 → TransmuteCD（或 `/tcd options`），可开关小地图按钮、报警音效、战斗中缺增益报警、启用「冬幕圣诞」皮肤，设置上线 / 重载自动打开主面板，还可「立即读取游戏内 CD」「测试预警弹窗」
 - **多语言**：中文客户端（zhCN / zhTW）显示中文，其余语言自动显示英文；物品名运行时取自客户端
 
 ## 命令
@@ -72,6 +97,8 @@
 |---|---|
 | `/tcd` | 显示 / 隐藏主面板 |
 | `/tcd prep` | 打开出门备品 & 拍卖行性价比 Top3 |
+| `/tcd quest` | 打开任务物品采购清单（`/tcd quest debug` 诊断；也支持 `/tcd 任务`、`/tcd map`） |
+| `/tcd skin`（或 `/tcd theme`、`/tcd 皮肤`） | 切换界面皮肤（暗金经典 ↔ 冬幕圣诞；也可用 `/tcd xmas` / `/tcd classic`） |
 | `/tcd options` | 打开设置页（ESC → 插件 → TransmuteCD） |
 | `/tcd list` | 在聊天栏查看所有角色的 CD 状态 |
 | `/tcd arcanite` / `salt` / `mooncloth` / `research` | 手动记录对应冷却 |
@@ -95,13 +122,17 @@
 3. 面板隐藏后可在 ESC → 插件 → TransmuteCD 里重新显示
 4. 在设置页或主面板左下角开启「增益报警」（默认关闭）
 
+> 从旧版更新到 2.8.0 时新增了 `Media/` 贴图目录，请**完整重启一次游戏客户端**（不是 `/reload`）让游戏索引新贴图；重启后换肤即时生效。
+
 ## 说明与已知限制
 
 - 推荐清单中药水 / 药剂的 `power` 为估算强度值，用于排序，非官方数据
 - 推荐与设施关键词基于无限服的物品命名；换服务器或客户端语言时可能需要调整
 - 营地设施按客户端真实物品 ID 计数，查不到时退回名称关键词匹配
 - 战斗中客户端会隐藏部分光环信息，增益报警以「不误报优先」：无法确认时不会响铃
-- 遇到问题时先跑 `/tcd debug` 或 `/tcd buff debug`，反馈时附上输出即可快速定位
+- 任务物品在 `PrepAdvisor.lua` 的固定目录 `QUEST_ITEM_CATALOG` 里按名称匹配（物品 ID 走 `C_Item.GetItemIDForItemInfo` / `GetItemInfo` / Auctionator 价格库反查）；目录只收拍卖行可买的物品，拾取绑定 / 任务物品不含；个别译名对不上时该行没有图标与价格（`/tcd quest debug` 显示 `id=nil`），在目录里改物品名即可。清单与角色任务日志无关
+- 首次更新到 2.8.0 后需完全重启一次客户端，游戏才会加载新增的 `Media/*.tga` 贴图；之后切换皮肤无需重载
+- 遇到问题时先跑 `/tcd debug`、`/tcd buff debug` 或 `/tcd quest debug`，反馈时附上输出即可快速定位
 
 ## 更新记录
 
